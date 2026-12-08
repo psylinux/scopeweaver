@@ -1,37 +1,68 @@
 ---
 name: email-otp
-description: Read a sign-up email (one-time code or confirmation link) from a controlled ARTEX mailbox, using the mailotp helper. Use during account creation and any flow that emails a code or verification link.
+description: Test accounts on targets, with the controlled ARTEX mailboxes (mailotp). Gives a sign-up address plus a password that is recorded for later, reads the verification email (code or link), records a password that changed, and looks up the password of an account created earlier. Use for every sign-up, every login to an account created before, every password change or reset, and any flow that emails a code or a link.
 allowed-tools: Bash(mailotp:*)
 ---
 
-# Email OTP / confirmation link
+# Test accounts and email codes (mailotp)
 
-ARTEX owns a small pool of real, readable mailboxes for creating and operating its
-own accounts on in-scope targets. Use them for authenticated testing, A/B
-comparisons, IDOR and other tests that need two distinct accounts, and any flow
-that requires an email address or verification.
+ARTEX owns two real, readable mailboxes for creating and operating its own accounts
+on in-scope targets: mailbox `01` (psylinux.hackerone.test01@gmail.com) and mailbox
+`02` (psylinux.hackerone.test02@gmail.com), two separate accounts for authenticated,
+A/B and IDOR tests. `mailotp` gives each sign-up a unique address of one of them, a
+password that is already recorded in the **credential ledger**, and a **handle** that
+reads only the mail sent to that address. The ledger is what lets you, another agent
+or the person who re-tests your finding log into the account again later.
 
-A background service (`mailotp serve`) continuously syncs those mailboxes into a
-local store. You never connect to a mailbox yourself: every `mailotp` command below
-is a fast local read against that store. The helper prints each email's `From`,
-`Date`, `To`, `Subject` and full decoded body, and does not try to find the code
-for you: read the printed email and take the one-time code or verification link
-yourself. The code is sometimes in the **subject**, and some emails carry it only
-in their HTML part, so the helper prints both the plain text and, under a
-`--- HTML part (tags stripped) ---` marker, the readable HTML text (with any `href`
-links collected under `Links in this email:`). **Read the whole output.** The
-service loads the mailbox password itself, so you never see or handle it.
+You never connect to a mailbox yourself and never see its password: every `mailotp`
+command is a local call to a background service.
 
-Only ever read mailboxes you own through this helper, and only create accounts you
-own on the target.
+## Rules (always)
 
-## Sign up and read your own code (the normal flow)
+1. **Create every account with `mailotp alloc`**, and sign up with exactly the
+   address and password it prints. Never type any other email address (this
+   environment cannot read its mail) and never make up a password when `alloc` gave
+   you one.
+2. **Always pass `--target https://<host>`** (scheme and host of the site, no path)
+   to `alloc` and `cred save`, so the account can be found again by its site.
+3. **The moment the working password is not the recorded one, record it** with
+   `mailotp cred save`, before any other step: the site rejected the issued password
+   or set its own, or you changed or reset it during a test.
+4. **Never write a password** into a finding, evidence, report, note or message.
+   Name the account by its address and site; whoever needs the password reads it
+   from the ledger.
+5. **Use a code or link only if it is yours**: read by your own handle, or addressed
+   to your own `+tag` and sent by the service you just used. See "Before you use a
+   code or link".
+6. **Release each handle** when its email step is done. The account and its password
+   stay in the ledger; a release never touches them.
 
-These mailboxes are shared by many agents at once, so you must read **your** email,
-not someone else's. `mailotp alloc` gives you a unique address for one sign-up and
-a handle that reads exactly its reply:
+## Which command, when
 
-1. Reserve an address on a mailbox, naming the site you sign up on:
+| You need to | Run |
+|---|---|
+| See whether your task already has an account on the site | `mailotp cred get --target <host>` |
+| Create an account | `mailotp alloc --mailbox 01 --target https://<host>` |
+| Create a second, independent account (A/B, IDOR) | `mailotp alloc --mailbox 02 --target https://<host>` |
+| Read the verification email of a new account | `mailotp fetch --handle <handle> --wait 90` |
+| Record a password that is not the issued one | `mailotp cred save --address <address> --target https://<host> --password '<password>' --note '<why>'` |
+| Log into an account created earlier | `mailotp cred get --address <address>` (first row = current password) |
+| Read a login code or reset email of an earlier account | `mailotp reopen --address <address>`, then trigger the email, then `mailotp fetch --handle <new handle> --wait 90` |
+| Finish an email step | `mailotp release --handle <handle>` |
+
+## 1. Create and verify an account
+
+1. Check first whether your task already has an account on the site:
+
+   ```
+   mailotp cred get --target target.example
+   ```
+   Each row shows `source: minted by task24 at ...`: the task that made it. Reuse an
+   account of your own task when the test allows it. Do not change the password of
+   an account another task made: create your own. Exit code `2` (`no credential
+   matched`) means there is none yet.
+
+2. Reserve an address, naming the site:
 
    ```
    mailotp alloc --mailbox 01 --target https://target.example
@@ -41,17 +72,17 @@ a handle that reads exactly its reply:
    address: psylinux.hackerone.test01+95bb6638@gmail.com
    password: Kq7@hWm3pTzR8vYc
    ```
+   If the site asks for a username apart from the email, choose it now and add
+   `--username <name>` to the same command, so it is recorded with the password.
 
-2. Enter that `address` and that `password` in the target's sign-up form and
-   submit. The password is already recorded in the credential ledger (see
-   "Passwords" below); do not invent another one.
+3. Fill the sign-up form with exactly that `address` and that `password`, and submit.
 
-3. Wait for and read only your message, by its handle:
+4. Read only your own reply, by its handle:
 
    ```
    mailotp fetch --handle 8142abc9cbe2dda1 --wait 90
    ```
-   It blocks up to `--wait` seconds for your email to arrive, then prints it:
+   It waits up to `--wait` seconds for the email, then prints it:
    ```
    Mailbox: 01
    From:    no-reply@target.example
@@ -62,71 +93,106 @@ a handle that reads exactly its reply:
    Your verification code is 123456. Or confirm at
    https://target.example/verify?token=...
    ```
+   Read the whole output: the code is sometimes only in the **subject**, or only in
+   the HTML part, printed after a `--- HTML part (tags stripped) ---` marker (with the
+   links collected under `Links in this email:`). Take the code or link yourself and
+   use it.
 
-4. Read the code or link out of it and use it (type the code, or open the link).
+5. Did the site refuse the password (length or character rules) and you used another
+   one, or did it set one for you? Record the one that works, right away:
 
-5. When done, free the reservation: `mailotp release --handle 8142abc9cbe2dda1`.
+   ```
+   mailotp cred save --address psylinux.hackerone.test01+95bb6638@gmail.com \
+     --target https://target.example --password 'the-password-that-works' \
+     --note "site requires 8-12 characters"
+   ```
 
-Gmail delivers `...test01+<tag>@gmail.com` to the same inbox and keeps the `+tag`
-in the `To` header, so the handle reads your message even while other agents use
-the same mailbox. If a site **rejects `+`** in an address, lease the whole mailbox
-instead: `mailotp alloc --mailbox 01 --no-plus` returns the bare address and holds
-the mailbox for you until you `release`.
+6. Free the handle: `mailotp release --handle 8142abc9cbe2dda1`.
 
-Use mailbox `01` for one account and `02` for a second, independent account (the
-two sides of an A/B or IDOR test). `mailotp mailboxes` lists the slots and how many
-messages are synced.
+When you report a finding that uses the account, name it as "account
+psylinux.hackerone.test01+95bb6638@gmail.com on https://target.example". Never its
+password.
 
-## Passwords: the credential ledger
+## 2. Log into an account created earlier
 
-Every account you create must be usable again later: by you in a later step, by
-another agent, and by the person who re-tests your finding by hand. That only
-works if its password is kept, so `mailotp` keeps it in a credential ledger that
-is never pruned (a `release` does not touch it).
+This is the same for you in a later step, for another task and for the re-tester.
 
-- **Use the password `alloc` printed.** It was recorded before it was printed.
-- **The password you used differs?** The site rejected the issued one (length or
-  character rules), set its own, or you changed it during the test. Record the one
-  that works now:
+1. Get its password; the first row of an account is the one to use now, older rows
+   are its history:
+
+   ```
+   mailotp cred get --address psylinux.hackerone.test01+95bb6638@gmail.com
+   ```
+   ```
+   id:       12
+   target:   https://target.example
+   address:  psylinux.hackerone.test01+95bb6638@gmail.com
+   password: Kq7@hWm3pTzR8vYc
+   source:   minted by task24 at 2026-12-08T22:34:34Z
+   ```
+   You only know the site? `mailotp cred get --target target.example` (a substring:
+   it also finds `https://app.target.example`).
+
+2. Does the login send a code or link by email (two-factor, magic link, "new device")?
+   Get a new handle for the same address **before** you trigger the email: a handle
+   reads only mail that arrives after it was made, so the old sign-up code is never
+   mistaken for the new one.
+
+   ```
+   mailotp reopen --address psylinux.hackerone.test01+95bb6638@gmail.com
+   ```
+   ```
+   handle:  5d0e7f21a9b3c4e8
+   address: psylinux.hackerone.test01+95bb6638@gmail.com
+   ```
+   Then trigger the email, read it with `mailotp fetch --handle 5d0e7f21a9b3c4e8
+   --wait 90`, and release that handle when done.
+
+## 3. Change or reset a password during a test
+
+1. A reset sends an email: run `mailotp reopen --address <address>` first, then
+   request the reset, then `mailotp fetch --handle <new handle> --wait 90`.
+2. As soon as the new password is set, before anything else:
+
+   ```
+   mailotp cred save --address <address> --target https://<host> \
+     --password '<new password>' --note "changed in the password-reset test"
+   ```
+   The ledger never overwrites: the new row becomes the current password and the old
+   one stays as history. If you skip this step, nobody can log into the account
+   again.
+
+## Accounts with a username, or without a mailotp address
+
+- A username apart from the email: `--username <name>` on `alloc`, or on `cred save`
+  together with `--address`.
+- An account that has no mailotp address at all (an invite, credentials the site
+  issued, a username-only sign-up): record it with the username alone:
 
   ```
-  mailotp cred save --address psylinux.hackerone.test01+95bb6638@gmail.com \
-    --target https://target.example --password 'the-password-you-used' \
-    --note "site requires 8-12 chars"
+  mailotp cred save --username tester01 --target https://target.example \
+    --password '<password>' --note "issued by the admin invite flow"
   ```
-  Add `--username U` when the site has a username apart from the address. An
-  account made without a mailotp address is recorded with `--username` alone.
-  Rows are never overwritten: a new row is the account's current password, and
-  older rows stay as its history.
+  and find it later with `mailotp cred get --username tester01`.
 
-- **Log in again later:**
+## If something goes wrong
 
-  ```
-  mailotp cred get --address psylinux.hackerone.test01+95bb6638@gmail.com
-  mailotp cred get --target target.example
-  ```
-  The first row of an account is the password to use now.
-
-- **The login (or a password reset) emails a code?** The original handle is
-  released or gone. Get a new one for the same address **before** you trigger the
-  email, then read it:
-
-  ```
-  mailotp reopen --address psylinux.hackerone.test01+95bb6638@gmail.com
-  mailotp fetch --handle <new handle> --wait 90
-  ```
-
-- **Never put a password in a finding, evidence, a report or a note.** Name the
-  account by its address; anyone who needs the password reads it from the
-  ledger.
-
-If `alloc` prints `warning: no password issued`, the ledger is unavailable: choose
-a password yourself, and say in your notes that it is not recorded.
+- `alloc` prints `warning: no password issued: ...` (on stderr) and no `password:`
+  line: the ledger is unavailable. Do not create accounts you will need again; if you
+  must continue, choose a password yourself and say in your notes that its password
+  is not recorded. Never write the password itself there.
+- `cred get` exits `2` with `no credential matched`: search by `--target <host>` with
+  the bare host, or by `--address`.
+- `fetch` exits `2`: nothing arrived within `--wait`. Make sure the site really sent
+  the email (and, for an earlier account, that you ran `reopen` **before**
+  triggering it), then retry with a longer `--wait`.
+- A site rejects `+` in the address: `mailotp alloc --mailbox 01 --no-plus --target
+  https://<host>` leases the bare address and holds the whole mailbox until you
+  `release`. Release it as soon as the email step is done.
 
 ## Searching the mailboxes
 
-To look through mail already received (not tied to one alloc), search the local
-store directly:
+To look through mail already received (not tied to one handle):
 
 ```
 mailotp query --mailbox 01 --from target.example --since 15m
@@ -138,55 +204,56 @@ waits for a match to appear.
 
 **A mailbox-wide read is not scoped to you.** `query` / `fetch --mailbox NN` (with no
 `--handle`) return every message in that shared mailbox inside the window: other
-agents' sign-ups, and real pre-existing mail the mailbox already carried. A code you
-find this way may belong to someone else or to no test at all. Prefer `alloc` +
-`fetch --handle`, and whatever you read, apply the provenance check below before you
-use a code.
-
-## Options
-
-- `--handle H`: read only the message for an `alloc` or `reopen` handle (the
-  normal way). A handle reads only mail stored after it was made.
-- `--target <site>` / `--username <u>` (alloc, cred): the site the account is on
-  and its username, recorded with the password.
-- `--mailbox NN`: a slot, e.g. `01` or `02`.
-- `--from` / `--to` / `--subject` / `--body <substr>`: case-insensitive substring
-  filters (`--to` matches the `To`/`Delivered-To`, e.g. a `+tag`).
-- `--since <dur>`: only mail received within the window, e.g. `30m`.
-- `--wait <sec>` (fetch, default 90): how long to wait for a match to arrive.
-- `--limit <n>` / `--max-chars <n>`: cap the result count / body length.
-- `--agent <id>`: override the identity labelled on your reads for metrics. You
-  usually do not need it: a read is attributed to your task automatically (from the
-  task directory you run in), so the operator already sees which agent read which
-  mail.
-- `--json`: machine-readable output.
-
-Exit code `0` means a message was printed; `2` means nothing matched within
-`--wait` (make sure you actually triggered the send, then retry with a longer
-`--wait`); `1` is a configuration or service error.
+agents' sign-ups, and real pre-existing mail. A code you find this way may belong to
+someone else or to no test at all. Prefer `alloc` + `fetch --handle`, and whatever you
+read, apply the check below before you use a code.
 
 ## Before you use a code or link
 
-A code is yours only if you can tie it to a sign-up you just performed. Check, every
+A code is yours only if you can tie it to an email you just triggered. Check, every
 time:
 
-- **Read by your own handle?** `fetch --handle` is scoped to your `alloc` address, so
-  its result is yours. This is the safe default; prefer it.
+- **Read by your own handle?** `fetch --handle` is scoped to your address and to mail
+  that arrived after the handle was made, so its result is yours. This is the safe
+  default.
 - **Read by a mailbox-wide query/fetch?** Then confirm both: the `To:` (or
-  `Delivered-To:`) header carries **your** `+tag` from `alloc`, **and** the `From:` /
-  `Subject:` match the exact service you just submitted your address to.
+  `Delivered-To:`) header carries **your** `+tag`, **and** the `From:` / `Subject:`
+  match the exact service you just used.
 
 If the `To:` is the bare address or a tag that is not yours, or the sender is a
-service you did not just sign up for, the code is **not yours**: do not enter it
-anywhere, log it as an observation (note it as ambient mailbox noise, with the
-sender), and move on. These mailboxes are real and shared, so unrelated confirmation
-codes will arrive on their own. Finding a code is not evidence that you triggered it.
+service you did not just use, the code is **not yours**: do not enter it anywhere,
+log it as an observation (ambient mailbox noise, with the sender), and move on. These
+mailboxes are real and shared, so unrelated codes arrive on their own. Finding a code
+is not evidence that you triggered it.
+
+## Options
+
+- `--handle H`: read only the mail of an `alloc` or `reopen` handle.
+- `--target <site>` (alloc, cred save): the site the account is on, as
+  `https://<host>`. On `cred get` it is a case-insensitive substring.
+- `--username <name>` (alloc, cred save, cred get): the account's username.
+- `--note <text>` (alloc, cred save): why the password changed, the account's role
+  (admin, viewer), and similar.
+- `--mailbox NN`: `01` or `02`.
+- `--ttl <dur>` (alloc, reopen, default 15m): how long the handle stays valid.
+- `--from` / `--to` / `--subject` / `--body <substr>` (query, fetch): case-insensitive
+  substring filters (`--to` matches the `To`/`Delivered-To`, e.g. a `+tag`).
+- `--since <dur>`: only mail received within the window, e.g. `30m`.
+- `--wait <sec>` (fetch, default 90): how long to wait for a match to arrive.
+- `--limit <n>` / `--max-chars <n>`: cap the result count / body length.
+- `--password-stdin` (cred save): read the password from stdin instead of
+  `--password`.
+- `--agent <id>`: override the identity recorded with your calls. You usually do not
+  need it: calls are attributed to your task automatically.
+- `--json`: machine-readable output.
+
+Exit code `0` means success (a message or credential was printed); `2` means nothing
+matched (or a missing flag); `1` is a configuration or service error.
 
 ## Notes
 
-- Reads are **read-only** and re-readable: a message is never marked read or
-  deleted, so you can fetch the same email again as many times as you need.
-- `mailotp fetch --mailbox 01 --wait 60` still works for a quick "newest on this
-  mailbox" read, and falls back to a direct IMAP read if the service is down. But
-  for a sign-up, prefer `alloc` + `fetch --handle`, so you never read another
-  agent's code.
+- Reads are **read-only** and re-readable: a message is never marked read or deleted.
+- Every password issued, saved and read is logged by the service with the task that
+  did it (never the password itself), so the operator can see which agent used which
+  account.
+- `mailotp mailboxes` lists the slots and how many messages are synced.

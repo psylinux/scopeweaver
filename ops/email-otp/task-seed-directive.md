@@ -1,59 +1,75 @@
-# email-otp: the task goal directive (seed this into every new task)
+# email-otp: what every task must tell its agents about test accounts
 
-Agents read their sign-up mail the way the task's **goal** tells them to, not the way
-the skill does. The `email-otp` skill is only loaded on demand; the goal (an
-`exploration_nodes` row, `kind=goal`, `origin=human`) is injected into the task and is
-what actually drives behaviour. So the mailbox guidance has to live in the goal too.
+Agents follow what their prompt tells them, and the `email-otp` skill is only read
+when an agent decides to load it (and only by agents the skill is made visible to, in
+Settings > Agents). So the rules for test accounts have to be in the task itself, in
+one of two places:
 
-There is **no template** for this: the goal is seeded by the operator at task creation
-(`create`), per task. Each task carries its own copy - it is not global, and updating
-one task's goal does not touch the others or any future task. When you create a new
-task, seed the goal below so the new task is born with the scoped, provenance-checked
-flow. (Existing tasks 13-22 were updated in place on 2026-11-25; see TICKET-011.)
+- **A new task**: seed the canonical goal text below into its goal at creation. The
+  goal is per task (there is no template) and the planner and main agent read it as
+  `{{.Goal}}`.
+- **An existing task**: its goal cannot be edited through the API, so add the two
+  constraints below with `POST /api/tasks/<id>/constraints`. Constraints are injected
+  into the planner **and worker** system prompts every round, at the highest
+  priority, so they reach the agent that actually runs `mailotp`.
 
-## Canonical goal text
+## Canonical goal text (new tasks)
 
 ```
-For any signup, login, or verification flow that needs an email, use the controlled
-mailboxes through mailotp (mailbox 01 is psylinux.hackerone.test01@gmail.com, 02 is
-psylinux.hackerone.test02@gmail.com); never use an address mailotp did not give you,
-because this environment cannot read its mail.
-Reserve a unique address with `mailotp alloc --mailbox 01`
-(use `--mailbox 02` for a second, independent account), enter the printed address in
-the target, then read ONLY your own reply with `mailotp fetch --handle <h> --wait 90`;
-run `mailotp release --handle <h>` when done. Pass `--target <site>` to alloc and use
-the password it prints, which is already recorded; if the site rejects it or sets
-another, or you change it later, record the one you used with `mailotp cred save
---address <addr> --target <site> --password '<pw>'`. To use the account again,
-`mailotp cred get --address <addr>` gives its current password and `mailotp reopen
---address <addr>` gives a new handle for a login or reset email (run it before you
-trigger the email). Never put a password in a finding, evidence or report; name the
-account by its address. Read the whole printed email, including
-the "--- HTML part ---" section (the code is sometimes only in the HTML, or in the
-subject). Use a code or link only if the email is addressed to your own +tag (or you
-read it by your handle) AND the sender matches the service you just signed up for; a
-code from any other sender or tag is not yours, so log it as ambient mailbox noise and
-ignore it. Mailbox 01 and mailbox 02 are two separate accounts for authenticated, A/B,
-and IDOR tests. Only create and access accounts you own. See the email-otp skill for
-details.
+Test accounts and email codes: use only mailotp (details in the email-otp skill).
+1. Before creating an account, check whether your task already has one on the site:
+`mailotp cred get --target <host>`.
+2. Create an account with `mailotp alloc --mailbox 01 --target https://<host>` (use
+`--mailbox 02` for a second, independent account for A/B and IDOR tests). Sign up with
+exactly the printed address and password. Never type an email address mailotp did not
+issue (this environment cannot read its mail) and never make up a password.
+3. Read the verification email with `mailotp fetch --handle <handle> --wait 90`. Read
+the whole email, including the "--- HTML part ---" section and the subject. Use a code
+or link only if you read it by your own handle (or it is addressed to your own +tag)
+AND the sender is the service you just used; anything else is ambient mailbox noise,
+log it and ignore it. Then `mailotp release --handle <handle>`.
+4. If the password that works is not the printed one (the site rejected it or set its
+own, or you changed or reset it), record it at once, before any other step:
+`mailotp cred save --address <address> --target https://<host> --password '<password>'
+--note '<why>'`.
+5. To log in again later: `mailotp cred get --address <address>` gives the current
+password (first row). If that login or a password reset sends an email, run
+`mailotp reopen --address <address>` BEFORE triggering it, then read it with
+`mailotp fetch --handle <new handle> --wait 90`, then release that handle.
+6. Never write a password into a finding, evidence, report or note: name the account
+by its address and site. Mailbox 01 is psylinux.hackerone.test01@gmail.com and 02 is
+psylinux.hackerone.test02@gmail.com. Only create and access accounts you own.
 ```
 
-## 2026-12-08: the credential ledger
+## Constraints (existing tasks)
 
-The goal text above gained the sentences about the password `alloc` prints, `cred
-save`, `cred get` and `reopen`. Agents used to invent a password at sign-up and
-keep it nowhere, so an account could not be logged into again for a re-test or a
-reproduction. Only tasks created after the ledger is deployed are born with the
-new text; existing tasks keep the old goal until it is updated in place (as was
-done for tasks 13-22 on 2026-11-25). Change record:
-`programs/_ops/artex/2026-12-08-mailotp-credentials/` in the bug bounty tree.
+Add both to each task, as `{"kind": "...", "text": "..."}`:
 
-## Why the old wording was a problem
+`allow`:
 
-The previous seed said "run `mailotp fetch --mailbox 01` (or `--mailbox 02`)". A
-mailbox-wide read returns every message in that shared mailbox inside the window -
-other agents' sign-ups and pre-existing mail included - so an agent can read a code
-that is not its own. On 2026-11-25 task 13 read a stray `verificationemail.com` code
-(953408) it never triggered and correctly held; across the fleet the mailbox-wide read
-was the dominant pattern (activity: `query --mailbox` 77, `alloc` 24, `fetch --handle`
-52) and no goal mentioned `alloc`/`--handle` at all.
+```
+Test accounts (mailotp): create every account with `mailotp alloc --mailbox 01 --target https://<host>` (`--mailbox 02` for a second, independent account) and sign up with exactly the printed address and password. If the password that works is not the printed one (the site rejected it or set its own, or you changed or reset it), record it at once with `mailotp cred save --address <address> --target https://<host> --password '<password>' --note '<why>'`. To log into an account created earlier, `mailotp cred get --address <address>` gives its current password (first row); if that login or a reset sends an email, run `mailotp reopen --address <address>` before triggering it and read it with `mailotp fetch --handle <new handle> --wait 90`. Details: the email-otp skill.
+```
+
+`deny`:
+
+```
+Writing an account's password into a finding, evidence, report, note or message (name the account by its address and site instead); signing up with an email address mailotp did not issue; making up a password when `mailotp alloc` printed one.
+```
+
+## History
+
+- **2026-12-08, the credential ledger**: `alloc` issues a recorded password, and
+  `cred save`, `cred get` and `reopen` were added. Agents used to invent a password
+  at sign-up and keep it nowhere, so an account could not be logged into again for a
+  re-test or a reproduction. The goal text was rewritten as numbered steps, and the
+  two constraints were written for the tasks that already existed. Change record:
+  `programs/_ops/artex/2026-12-08-mailotp-credentials/` in the bug bounty tree.
+- **2026-11-25, TICKET-011**: the previous seed said "run `mailotp fetch --mailbox
+  01` (or `--mailbox 02`)". A mailbox-wide read returns every message in that shared
+  mailbox inside the window, other agents' sign-ups and pre-existing mail included,
+  so an agent can read a code that is not its own. On 2026-11-25 task 13 read a stray
+  `verificationemail.com` code (953408) it never triggered and correctly held; across
+  the fleet the mailbox-wide read was the dominant pattern (activity: `query
+  --mailbox` 77, `alloc` 24, `fetch --handle` 52) and no goal mentioned
+  `alloc`/`--handle` at all. Tasks 13-22 of the old instance were updated in place.
