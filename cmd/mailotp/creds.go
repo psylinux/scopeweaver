@@ -1,0 +1,313 @@
+// creds.go - the credential ledger behind alloc, cred save, cred get and reopen.
+//
+// An account an agent creates on a target with a mailotp address can only be
+// used again later (a Level 2 re-test, a second session, a reproduction for a
+// report) if its password is kept. The ledger keeps it. It is a SQLite file of
+// its own, not a table in the message corpus, for two reasons:
+//
+//   - the corpus is pruned (messages after --retain-days, allocations 7 days
+//     after they were made), and a credential has to outlive both;
+//   - the corpus sits on the ARTEX data volume, which other containers mount to
+//     reach the socket, while a credential belongs with the other secrets in
+//     ~/.config/bugbounty (mode 600, outside the archived tree).
+//
+// Rows are append-only. A password the target forced, a password changed during
+// an exploration or a corrected username is a new row, so the history of an
+// account is kept; reads return the newest row first.
+package main
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/big"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Credential sources.
+const (
+	credMinted = "minted" // issued by alloc together with the address
+	credSaved  = "saved"  // recorded by the caller with cred save
+)
+
+// CredStore is the append-only credential ledger.
+type CredStore struct {
+	db *sql.DB
+}
+
+// Credential is one ledger row.
+type Credential struct {
+	ID        int64
+	Address   string
+	Mailbox   string
+	Target    string
+	Username  string
+	Password  string
+	Source    string
+	Handle    string
+	Agent     string
+	Note      string
+	CreatedAt time.Time
+}
+
+// CredFilter selects ledger rows. Address and Username match exactly, ignoring
+// case; Target matches as a case-insensitive substring, so "example.com" finds
+// "https://app.example.com/signup". At least one of the three is required, so a
+// caller cannot dump the whole ledger in one read.
+type CredFilter struct {
+	Address  string
+	Target   string
+	Username string
+	Limit    int
+}
+
+const credSchema = `
+CREATE TABLE IF NOT EXISTS credentials (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  address     TEXT NOT NULL DEFAULT '',
+  mailbox     TEXT NOT NULL DEFAULT '',
+  target      TEXT NOT NULL DEFAULT '',
+  username    TEXT NOT NULL DEFAULT '',
+  password    TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  handle      TEXT NOT NULL DEFAULT '',
+  agent       TEXT NOT NULL DEFAULT '',
+  note        TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credentials_address ON credentials(address COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_credentials_username ON credentials(username COLLATE NOCASE);
+`
+
+// OpenCredStore opens (creating if needed) the ledger at path.
+//
+// Only the last directory of path is created (0700). If its parent is missing,
+// for example because the secrets folder is not mounted into the container,
+// opening fails instead of writing the ledger somewhere a container recreate
+// would silently discard. The file is created 0600 before SQLite opens it:
+// SQLite gives its journal, WAL and shared-memory files the mode of the
+// database file, so they stay 0600 as well.
+func OpenCredStore(path string) (*CredStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("no credential ledger path")
+	}
+	dir := filepath.Dir(path)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("credential ledger dir: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("credential ledger file: %w", err)
+	}
+	f.Close()
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, fmt.Errorf("credential ledger mode: %w", err)
+	}
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(credSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("apply credential schema: %w", err)
+	}
+	return &CredStore{db: db}, nil
+}
+
+// Close closes the underlying database.
+func (c *CredStore) Close() error { return c.db.Close() }
+
+// Add appends one row and returns its id. CreatedAt defaults to now.
+func (c *CredStore) Add(cr Credential) (int64, error) {
+	if cr.Password == "" {
+		return 0, errors.New("a password is required")
+	}
+	if cr.Source != credMinted && cr.Source != credSaved {
+		return 0, fmt.Errorf("bad credential source %q", cr.Source)
+	}
+	if cr.Address == "" && cr.Username == "" {
+		return 0, errors.New("an address or a username is required")
+	}
+	if cr.CreatedAt.IsZero() {
+		cr.CreatedAt = time.Now()
+	}
+	res, err := c.db.Exec(
+		`INSERT INTO credentials (address, mailbox, target, username, password, source, handle, agent, note, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		cr.Address, cr.Mailbox, cr.Target, cr.Username, cr.Password, cr.Source, cr.Handle, cr.Agent, cr.Note,
+		cr.CreatedAt.Unix(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// Find returns the rows matching f, newest first.
+func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
+	var where []string
+	var args []any
+	if f.Address != "" {
+		where = append(where, "address = ? COLLATE NOCASE")
+		args = append(args, f.Address)
+	}
+	if f.Username != "" {
+		where = append(where, "username = ? COLLATE NOCASE")
+		args = append(args, f.Username)
+	}
+	if f.Target != "" {
+		where = append(where, "instr(lower(target), lower(?)) > 0")
+		args = append(args, f.Target)
+	}
+	if len(where) == 0 {
+		return nil, errors.New("give an address, a target or a username")
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	q := `SELECT id, address, mailbox, target, username, password, source, handle, agent, note, created_at
+	      FROM credentials WHERE ` + strings.Join(where, " AND ") + ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := c.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Credential
+	for rows.Next() {
+		var cr Credential
+		var created int64
+		if err := rows.Scan(&cr.ID, &cr.Address, &cr.Mailbox, &cr.Target, &cr.Username, &cr.Password,
+			&cr.Source, &cr.Handle, &cr.Agent, &cr.Note, &created); err != nil {
+			return nil, err
+		}
+		cr.CreatedAt = time.Unix(created, 0)
+		out = append(out, cr)
+	}
+	return out, rows.Err()
+}
+
+// credView is a ledger row as handed to a client.
+func credView(c Credential) CredView {
+	return CredView{
+		ID: c.ID, Address: c.Address, Mailbox: c.Mailbox, Target: c.Target, Username: c.Username,
+		Password: c.Password, Source: c.Source, Agent: c.Agent, Note: c.Note,
+		CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+// Password alphabet. It leaves out characters that are easy to misread when a
+// person types the password again during a re-test (0/O, 1/l/I). The one
+// symbol is "@" or "!", which nearly every "needs a special character" rule
+// accepts and which need no quoting in a JSON string, a form field or a shell
+// argument.
+const (
+	pwUpper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+	pwLower   = "abcdefghijkmnopqrstuvwxyz"
+	pwDigits  = "23456789"
+	pwSymbols = "@!"
+	pwLength  = 16
+)
+
+// generatePassword returns a pwLength-character password from crypto/rand with
+// at least one upper case letter, one lower case letter and one digit, exactly
+// one symbol, and a letter first. It never falls back to a weaker source.
+func generatePassword() (string, error) {
+	out := make([]byte, 0, pwLength)
+	for _, set := range []string{pwUpper, pwLower, pwDigits, pwSymbols} {
+		ch, err := randChar(set)
+		if err != nil {
+			return "", err
+		}
+		out = append(out, ch)
+	}
+	alnum := pwUpper + pwLower + pwDigits
+	for len(out) < pwLength {
+		ch, err := randChar(alnum)
+		if err != nil {
+			return "", err
+		}
+		out = append(out, ch)
+	}
+	for i := len(out) - 1; i > 0; i-- {
+		j, err := randIndex(i + 1)
+		if err != nil {
+			return "", err
+		}
+		out[i], out[j] = out[j], out[i]
+	}
+	if !isPwLetter(out[0]) {
+		for i := 1; i < len(out); i++ {
+			if isPwLetter(out[i]) {
+				out[0], out[i] = out[i], out[0]
+				break
+			}
+		}
+	}
+	return string(out), nil
+}
+
+func randIndex(n int) (int, error) {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0, fmt.Errorf("random source: %w", err)
+	}
+	return int(v.Int64()), nil
+}
+
+func randChar(set string) (byte, error) {
+	i, err := randIndex(len(set))
+	if err != nil {
+		return 0, err
+	}
+	return set[i], nil
+}
+
+func isPwLetter(b byte) bool {
+	return strings.IndexByte(pwUpper, b) >= 0 || strings.IndexByte(pwLower, b) >= 0
+}
+
+// splitMailboxAddress maps an address to the configured mailbox it belongs to:
+// the bare mailbox address (tag "") or that address with a +tag. Case is
+// ignored and the returned tag is lower case. ok is false for any other address.
+func splitMailboxAddress(addr string, mboxes []mbConfig) (mb mbConfig, tag string, ok bool) {
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	at := strings.LastIndexByte(addr, '@')
+	if at <= 0 {
+		return mbConfig{}, "", false
+	}
+	local, domain := addr[:at], addr[at+1:]
+	for _, m := range mboxes {
+		base := strings.ToLower(m.Email)
+		bat := strings.LastIndexByte(base, '@')
+		if bat <= 0 || base[bat+1:] != domain {
+			continue
+		}
+		bl := base[:bat]
+		if local == bl {
+			return m, "", true
+		}
+		if strings.HasPrefix(local, bl+"+") && len(local) > len(bl)+1 {
+			return m, local[len(bl)+1:], true
+		}
+	}
+	return mbConfig{}, "", false
+}
+
+// reopenTagRe is what reopen accepts as a +tag. alloc issues hex tags, so letters and
+// digits cover every real one; anything else (notably % and _, which are LIKE
+// wildcards in the corpus query) could widen a handle's read beyond its address.
+var reopenTagRe = regexp.MustCompile(`^[a-z0-9]{1,64}$`)
+
+func validTag(tag string) bool { return reopenTagRe.MatchString(tag) }

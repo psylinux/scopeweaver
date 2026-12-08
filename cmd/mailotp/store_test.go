@@ -116,6 +116,36 @@ func TestConcurrentSignupIsolation(t *testing.T) {
 	}
 }
 
+// insertIngestedAt stores a message as if the poller had ingested it at the
+// given time (Insert always stamps now), to model mail that predates a handle.
+func insertIngestedAt(t *testing.T, s *Store, m StoredMsg, ingested time.Time) {
+	t.Helper()
+	_, err := s.db.Exec(
+		`INSERT INTO messages (mailbox, folder, uid, message_id, from_addr, to_addr, delivered_to, subject, date, body, ingested_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		m.Mailbox, m.Folder, m.UID, m.MessageID, m.From, m.To, m.DeliveredTo, m.Subject, m.Date.Unix(), m.Body, ingested.Unix(),
+	)
+	if err != nil {
+		t.Fatalf("insertIngestedAt: %v", err)
+	}
+}
+
+func TestQueryIngestedSince(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now()
+	insertIngestedAt(t, s, StoredMsg{Mailbox: "01", Folder: "INBOX", UID: 1, To: "x+t1@example.com", Body: "old code 111", Date: now.Add(-2 * time.Hour)}, now.Add(-2*time.Hour))
+	mustInsert(t, s, StoredMsg{Mailbox: "01", Folder: "INBOX", UID: 2, To: "x+t1@example.com", Body: "new code 222", Date: now})
+
+	got, _ := s.Query(Filter{Tag: "+t1"})
+	if len(got) != 2 {
+		t.Fatalf("without a floor both messages match, got %d", len(got))
+	}
+	got, _ = s.Query(Filter{Tag: "+t1", IngestedSince: now.Add(-time.Minute)})
+	if len(got) != 1 || got[0].Body != "new code 222" {
+		t.Fatalf("ingested floor should keep only the new message, got %+v", got)
+	}
+}
+
 func TestAllocationLifecycle(t *testing.T) {
 	s := newTestStore(t)
 	a := Allocation{Handle: "h1", Mailbox: "01", Tag: "a1b2c3", Address: "x+a1b2c3@gmail.com", State: "open", CreatedAt: time.Now(), TTL: 15 * time.Minute}

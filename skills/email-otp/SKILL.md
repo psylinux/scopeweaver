@@ -31,17 +31,20 @@ These mailboxes are shared by many agents at once, so you must read **your** ema
 not someone else's. `mailotp alloc` gives you a unique address for one sign-up and
 a handle that reads exactly its reply:
 
-1. Reserve an address on a mailbox:
+1. Reserve an address on a mailbox, naming the site you sign up on:
 
    ```
-   mailotp alloc --mailbox 01
+   mailotp alloc --mailbox 01 --target https://target.example
    ```
    ```
    handle:  8142abc9cbe2dda1
    address: psylinux.hackerone.test01+95bb6638@gmail.com
+   password: Kq7@hWm3pTzR8vYc
    ```
 
-2. Enter that `address` in the target's sign-up / email field and submit.
+2. Enter that `address` and that `password` in the target's sign-up form and
+   submit. The password is already recorded in the credential ledger (see
+   "Passwords" below); do not invent another one.
 
 3. Wait for and read only your message, by its handle:
 
@@ -74,6 +77,52 @@ Use mailbox `01` for one account and `02` for a second, independent account (the
 two sides of an A/B or IDOR test). `mailotp mailboxes` lists the slots and how many
 messages are synced.
 
+## Passwords: the credential ledger
+
+Every account you create must be usable again later: by you in a later step, by
+another agent, and by the person who re-tests your finding by hand. That only
+works if its password is kept, so `mailotp` keeps it in a credential ledger that
+is never pruned (a `release` does not touch it).
+
+- **Use the password `alloc` printed.** It was recorded before it was printed.
+- **The password you used differs?** The site rejected the issued one (length or
+  character rules), set its own, or you changed it during the test. Record the one
+  that works now:
+
+  ```
+  mailotp cred save --address psylinux.hackerone.test01+95bb6638@gmail.com \
+    --target https://target.example --password 'the-password-you-used' \
+    --note "site requires 8-12 chars"
+  ```
+  Add `--username U` when the site has a username apart from the address. An
+  account made without a mailotp address is recorded with `--username` alone.
+  Rows are never overwritten: a new row is the account's current password, and
+  older rows stay as its history.
+
+- **Log in again later:**
+
+  ```
+  mailotp cred get --address psylinux.hackerone.test01+95bb6638@gmail.com
+  mailotp cred get --target target.example
+  ```
+  The first row of an account is the password to use now.
+
+- **The login (or a password reset) emails a code?** The original handle is
+  released or gone. Get a new one for the same address **before** you trigger the
+  email, then read it:
+
+  ```
+  mailotp reopen --address psylinux.hackerone.test01+95bb6638@gmail.com
+  mailotp fetch --handle <new handle> --wait 90
+  ```
+
+- **Never put a password in a finding, evidence, a report or a note.** Name the
+  account by its address; anyone who needs the password reads it from the
+  ledger.
+
+If `alloc` prints `warning: no password issued`, the ledger is unavailable: choose
+a password yourself, and say in your notes that it is not recorded.
+
 ## Searching the mailboxes
 
 To look through mail already received (not tied to one alloc), search the local
@@ -96,7 +145,10 @@ use a code.
 
 ## Options
 
-- `--handle H`: read only the message for an `alloc` handle (the normal way).
+- `--handle H`: read only the message for an `alloc` or `reopen` handle (the
+  normal way). A handle reads only mail stored after it was made.
+- `--target <site>` / `--username <u>` (alloc, cred): the site the account is on
+  and its username, recorded with the password.
 - `--mailbox NN`: a slot, e.g. `01` or `02`.
 - `--from` / `--to` / `--subject` / `--body <substr>`: case-insensitive substring
   filters (`--to` matches the `To`/`Delivered-To`, e.g. a `+tag`).

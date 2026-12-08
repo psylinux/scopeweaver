@@ -19,7 +19,14 @@ mailboxes instead of the psylinux@wearehackerone.com alias (that alias is not re
 from this environment). Reserve a unique address with `mailotp alloc --mailbox 01`
 (use `--mailbox 02` for a second, independent account), enter the printed address in
 the target, then read ONLY your own reply with `mailotp fetch --handle <h> --wait 90`;
-run `mailotp release --handle <h>` when done. Read the whole printed email, including
+run `mailotp release --handle <h>` when done. Pass `--target <site>` to alloc and use
+the password it prints, which is already recorded; if the site rejects it or sets
+another, or you change it later, record the one you used with `mailotp cred save
+--address <addr> --target <site> --password '<pw>'`. To use the account again,
+`mailotp cred get --address <addr>` gives its current password and `mailotp reopen
+--address <addr>` gives a new handle for a login or reset email (run it before you
+trigger the email). Never put a password in a finding, evidence or report; name the
+account by its address. Read the whole printed email, including
 the "--- HTML part ---" section (the code is sometimes only in the HTML, or in the
 subject). Use a code or link only if the email is addressed to your own +tag (or you
 read it by your handle) AND the sender matches the service you just signed up for; a
@@ -28,6 +35,16 @@ ignore it. Mailbox 01 and mailbox 02 are two separate accounts for authenticated
 and IDOR tests. Only create and access accounts you own. See the email-otp skill for
 details.
 ```
+
+## 2026-12-08: the credential ledger
+
+The goal text above gained the sentences about the password `alloc` prints, `cred
+save`, `cred get` and `reopen`. Agents used to invent a password at sign-up and
+keep it nowhere, so an account could not be logged into again for a re-test or a
+reproduction. Only tasks created after the ledger is deployed are born with the
+new text; existing tasks keep the old goal until it is updated in place (as was
+done for tasks 13-22 on 2026-11-25). Change record:
+`programs/_ops/artex/2026-12-08-mailotp-credentials/` in the bug bounty tree.
 
 ## Why the old wording was a problem
 

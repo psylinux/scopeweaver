@@ -7,11 +7,14 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-imap"
@@ -157,6 +160,10 @@ func cmdAlloc(args []string) int {
 	mailbox := fs.String("mailbox", "", "mailbox slot to allocate from, e.g. 01 (required)")
 	ttl := fs.Duration("ttl", 15*time.Minute, "how long the allocation (and any lease) stays valid")
 	noPlus := fs.Bool("no-plus", false, "lease the whole mailbox instead of a +tag (for sites that reject +)")
+	target := fs.String("target", "", "the site you are signing up on, recorded with the issued password")
+	username := fs.String("username", "", "the username you will use, when the site has one apart from the address")
+	note := fs.String("note", "", "free-text note recorded with the issued password")
+	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
 	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	if err := fs.Parse(args); err != nil {
@@ -167,7 +174,7 @@ func cmdAlloc(args []string) int {
 		fmt.Fprintln(os.Stderr, "mailotp alloc: --mailbox NN is required")
 		return 2
 	}
-	req := Request{Op: "alloc", Mailbox: slot, NoPlus: *noPlus}
+	req := Request{Op: "alloc", Mailbox: slot, NoPlus: *noPlus, Target: *target, Username: *username, Note: *note, Agent: resolveAgent(*agent)}
 	if *ttl > 0 {
 		req.TTLSec = int(ttl.Seconds())
 	}
@@ -180,14 +187,229 @@ func cmdAlloc(args []string) int {
 		fmt.Fprintf(os.Stderr, "mailotp alloc: %s\n", resp.Error)
 		return 1
 	}
+	printAllocation("alloc", resp, *asJSON)
+	if !*asJSON {
+		fmt.Fprintf(os.Stderr, "sign up with the address above, then: mailotp fetch --handle %s --wait 90\n", resp.Handle)
+		if resp.Password != "" {
+			fmt.Fprintf(os.Stderr, "use the password above, it is already recorded. If the site rejects it or sets another, record the one you used:\n  mailotp cred save --address %s --target <site> --password-stdin\n", resp.Address)
+		}
+	}
+	return 0
+}
+
+// allocOut is the JSON shape of an alloc or reopen reply. handle, address and
+// tag keep the keys alloc --json always printed.
+type allocOut struct {
+	Handle   string `json:"handle"`
+	Address  string `json:"address"`
+	Tag      string `json:"tag"`
+	Password string `json:"password,omitempty"`
+	Warning  string `json:"warning,omitempty"`
+}
+
+// printAllocation prints an alloc or reopen reply. The handle and address lines
+// keep their original format, so a caller parsing them is unaffected; the
+// password, when issued, is one more line.
+func printAllocation(cmd string, resp Response, asJSON bool) {
+	if asJSON {
+		b, _ := json.Marshal(allocOut{Handle: resp.Handle, Address: resp.Address, Tag: resp.Tag, Password: resp.Password, Warning: resp.Warning})
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("handle:  %s\naddress: %s\n", resp.Handle, resp.Address)
+	if resp.Password != "" {
+		fmt.Printf("password: %s\n", resp.Password)
+	}
+	if resp.Warning != "" {
+		fmt.Fprintf(os.Stderr, "mailotp %s: warning: %s\n", cmd, resp.Warning)
+	}
+}
+
+func cmdReopen(args []string) int {
+	fs := flag.NewFlagSet("reopen", flag.ContinueOnError)
+	address := fs.String("address", "", "an address used before, e.g. one alloc issued (required)")
+	ttl := fs.Duration("ttl", 15*time.Minute, "how long the new handle (and any lease) stays valid")
+	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
+	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*address) == "" {
+		fmt.Fprintln(os.Stderr, "mailotp reopen: --address A is required")
+		return 2
+	}
+	req := Request{Op: "reopen", Address: *address, Agent: resolveAgent(*agent)}
+	if *ttl > 0 {
+		req.TTLSec = int(ttl.Seconds())
+	}
+	resp, err := roundtrip(*socket, req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mailotp reopen: %v\n", err)
+		return 1
+	}
+	if resp.Error != "" {
+		fmt.Fprintf(os.Stderr, "mailotp reopen: %s\n", resp.Error)
+		return 1
+	}
+	printAllocation("reopen", resp, *asJSON)
+	if !*asJSON {
+		fmt.Fprintf(os.Stderr, "trigger the email on the site, then: mailotp fetch --handle %s --wait 90\nthe recorded password: mailotp cred get --address %s\n", resp.Handle, resp.Address)
+	}
+	return 0
+}
+
+// cmdCred dispatches `mailotp cred save` and `mailotp cred get`.
+func cmdCred(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "mailotp cred: save or get")
+		return 2
+	}
+	switch args[0] {
+	case "save":
+		return cmdCredSave(args[1:])
+	case "get":
+		return cmdCredGet(args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "mailotp cred: unknown subcommand %q (save or get)\n", args[0])
+		return 2
+	}
+}
+
+func cmdCredSave(args []string) int {
+	fs := flag.NewFlagSet("cred save", flag.ContinueOnError)
+	address := fs.String("address", "", "the address the account was created with")
+	handle := fs.String("handle", "", "the alloc handle, instead of --address (only while the handle exists)")
+	target := fs.String("target", "", "the site the account is on (required)")
+	username := fs.String("username", "", "the username, when the site has one apart from the address")
+	password := fs.String("password", "", "the password (prefer --password-stdin: a flag value shows in process lists)")
+	fromStdin := fs.Bool("password-stdin", false, "read the password from the first line of stdin")
+	note := fs.String("note", "", "free-text note, e.g. why the password changed")
+	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
+	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*target) == "" {
+		fmt.Fprintln(os.Stderr, "mailotp cred save: --target is required")
+		return 2
+	}
+	if *address == "" && *handle == "" && *username == "" {
+		fmt.Fprintln(os.Stderr, "mailotp cred save: give --address, --handle or --username")
+		return 2
+	}
+	pw := *password
+	if *fromStdin {
+		if pw != "" {
+			fmt.Fprintln(os.Stderr, "mailotp cred save: give --password or --password-stdin, not both")
+			return 2
+		}
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && err != io.EOF {
+			fmt.Fprintf(os.Stderr, "mailotp cred save: read stdin: %v\n", err)
+			return 1
+		}
+		pw = strings.TrimRight(line, "\r\n")
+	}
+	if pw == "" {
+		fmt.Fprintln(os.Stderr, "mailotp cred save: a password is required (--password-stdin or --password)")
+		return 2
+	}
+	req := Request{
+		Op: "cred_save", Address: *address, Handle: *handle, Target: *target, Username: *username,
+		Password: pw, Note: *note, Agent: resolveAgent(*agent),
+	}
+	resp, err := roundtrip(*socket, req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mailotp cred save: %v\n", err)
+		return 1
+	}
+	if resp.Error != "" {
+		fmt.Fprintf(os.Stderr, "mailotp cred save: %s\n", resp.Error)
+		return 1
+	}
+	if len(resp.Credentials) == 0 {
+		fmt.Fprintln(os.Stderr, "mailotp cred save: the daemon confirmed nothing")
+		return 1
+	}
+	v := resp.Credentials[0]
 	if *asJSON {
-		b, _ := json.Marshal(map[string]string{"handle": resp.Handle, "address": resp.Address, "tag": resp.Tag})
+		b, _ := json.Marshal(v)
 		fmt.Println(string(b))
 		return 0
 	}
-	fmt.Printf("handle:  %s\naddress: %s\n", resp.Handle, resp.Address)
-	fmt.Fprintf(os.Stderr, "sign up with the address above, then: mailotp fetch --handle %s --wait 90\n", resp.Handle)
+	who := v.Address
+	if who == "" {
+		who = v.Username
+	}
+	fmt.Printf("saved credential %d for %s on %s\n", v.ID, who, v.Target)
 	return 0
+}
+
+func cmdCredGet(args []string) int {
+	fs := flag.NewFlagSet("cred get", flag.ContinueOnError)
+	address := fs.String("address", "", "the address the account was created with")
+	target := fs.String("target", "", "the site, matched as a substring (example.com finds https://app.example.com)")
+	username := fs.String("username", "", "the username")
+	limit := fs.Int("limit", 20, "maximum rows to return, newest first")
+	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
+	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *address == "" && *target == "" && *username == "" {
+		fmt.Fprintln(os.Stderr, "mailotp cred get: give --address, --target or --username")
+		return 2
+	}
+	req := Request{Op: "cred_get", Address: *address, Target: *target, Username: *username, Limit: *limit, Agent: resolveAgent(*agent)}
+	resp, err := roundtrip(*socket, req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mailotp cred get: %v\n", err)
+		return 1
+	}
+	if resp.Error != "" {
+		fmt.Fprintf(os.Stderr, "mailotp cred get: %s\n", resp.Error)
+		return 1
+	}
+	if len(resp.Credentials) == 0 {
+		fmt.Fprintln(os.Stderr, "mailotp cred get: no credential matched")
+		return 2
+	}
+	printCredentials(resp.Credentials, *asJSON)
+	return 0
+}
+
+// printCredentials prints ledger rows, newest first. The first row for an
+// account is the password to use now; older rows are its history.
+func printCredentials(rows []CredView, asJSON bool) {
+	if asJSON {
+		b, _ := json.Marshal(rows)
+		fmt.Println(string(b))
+		return
+	}
+	for i, r := range rows {
+		if i > 0 {
+			fmt.Println()
+		}
+		fmt.Printf("id:       %d\ntarget:   %s\n", r.ID, r.Target)
+		if r.Address != "" {
+			fmt.Printf("address:  %s\n", r.Address)
+		}
+		if r.Username != "" {
+			fmt.Printf("username: %s\n", r.Username)
+		}
+		fmt.Printf("password: %s\n", r.Password)
+		by := ""
+		if r.Agent != "" {
+			by = " by " + r.Agent
+		}
+		fmt.Printf("source:   %s%s at %s\n", r.Source, by, r.CreatedAt)
+		if r.Note != "" {
+			fmt.Printf("note:     %s\n", r.Note)
+		}
+	}
 }
 
 func cmdRelease(args []string) int {

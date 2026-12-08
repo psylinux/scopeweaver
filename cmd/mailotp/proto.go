@@ -12,13 +12,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // Request is a single client call. Op selects the operation; the rest are the
 // optional arguments each op reads.
 type Request struct {
-	Op       string `json:"op"` // query | fetch | alloc | release | mailboxes | ping
+	Op       string `json:"op"` // query | fetch | alloc | release | reopen | cred_save | cred_get | mailboxes | ping
 	Mailbox  string `json:"mailbox,omitempty"`
 	From     string `json:"from,omitempty"`
 	To       string `json:"to,omitempty"`
@@ -32,6 +33,25 @@ type Request struct {
 	TTLSec   int    `json:"ttl_sec,omitempty"`
 	NoPlus   bool   `json:"no_plus,omitempty"`
 	MaxChars int    `json:"max_chars,omitempty"`
+	Address  string `json:"address,omitempty"`  // reopen, cred_save, cred_get
+	Target   string `json:"target,omitempty"`   // alloc, cred_save, cred_get: the site the account is on
+	Username string `json:"username,omitempty"` // alloc, cred_save, cred_get
+	Password string `json:"password,omitempty"` // cred_save
+	Note     string `json:"note,omitempty"`     // alloc, cred_save
+}
+
+// CredView is one credential ledger row as handed to the client.
+type CredView struct {
+	ID        int64  `json:"id"`
+	Address   string `json:"address,omitempty"`
+	Mailbox   string `json:"mailbox,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Username  string `json:"username,omitempty"`
+	Password  string `json:"password,omitempty"`
+	Source    string `json:"source"`
+	Agent     string `json:"agent,omitempty"`
+	Note      string `json:"note,omitempty"`
+	CreatedAt string `json:"created_at"`
 }
 
 // MsgView is a message as handed to the client (body capped at MaxChars).
@@ -64,6 +84,11 @@ type Response struct {
 	Handle    string        `json:"handle,omitempty"`
 	Address   string        `json:"address,omitempty"`
 	Tag       string        `json:"tag,omitempty"`
+	// Password is the one alloc issued, already recorded in the credential
+	// ledger. Empty when the ledger is unavailable; Warning then says why.
+	Password    string     `json:"password,omitempty"`
+	Warning     string     `json:"warning,omitempty"`
+	Credentials []CredView `json:"credentials,omitempty"`
 }
 
 // defaultSocketPath is where the client looks for the daemon and where the
@@ -81,6 +106,26 @@ func defaultDBPath() string {
 		return p
 	}
 	return filepath.Join(defaultDataDir(), "store.db")
+}
+
+// defaultCredDBPath is the credential ledger location, overridable with
+// MAILOTP_CRED_DB. It sits with the shared secrets (BUGBOUNTY_SECRETS_DIR, else
+// ~/.config/bugbounty) rather than on the data volume: what it holds is a
+// secret, and it has to outlive the pruned corpus. In the scopeweaver container
+// that folder is the host's ~/.config/bugbounty, bind-mounted.
+func defaultCredDBPath() string {
+	if p := os.Getenv("MAILOTP_CRED_DB"); p != "" {
+		return p
+	}
+	dir := strings.TrimSpace(os.Getenv("BUGBOUNTY_SECRETS_DIR"))
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		dir = filepath.Join(home, ".config", "bugbounty")
+	}
+	return filepath.Join(dir, "mailotp", "creds.db")
 }
 
 // defaultDataDir is the daemon's working directory, overridable with

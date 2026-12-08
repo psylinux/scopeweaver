@@ -34,6 +34,8 @@ type daemon struct {
 	maxChars   int
 	mboxes     []mbConfig
 	metrics    *metrics
+	creds      *CredStore // credential ledger; nil when unavailable
+	credsErr   string     // why the ledger is unavailable, reported to callers
 }
 
 func cmdServe(args []string) int {
@@ -46,6 +48,7 @@ func cmdServe(args []string) int {
 	maxChars := fs.Int("max-chars", defaultMaxChars, "cap stored body length")
 	pruneDays := fs.Int("retain-days", 7, "prune messages older than this many days")
 	metricsAddr := fs.String("metrics-addr", ":9469", "address for the Prometheus /metrics endpoint (empty disables)")
+	credDB := fs.String("cred-db", defaultCredDBPath(), "credential ledger path (empty disables it)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -73,6 +76,20 @@ func cmdServe(args []string) int {
 	}
 	defer store.Close()
 
+	// The ledger is best-effort at startup: without it the daemon still serves
+	// mail, alloc issues no password (and says why), and cred_save/cred_get
+	// report the reason. A missing ledger must not take sign-up codes down.
+	var creds *CredStore
+	credsErr := ""
+	if *credDB == "" {
+		credsErr = "disabled (--cred-db is empty)"
+	} else if c, err := OpenCredStore(*credDB); err != nil {
+		credsErr = err.Error()
+	} else {
+		creds = c
+		defer creds.Close()
+	}
+
 	initCharset()
 	d := &daemon{
 		store:      store,
@@ -83,6 +100,8 @@ func cmdServe(args []string) int {
 		maxChars:   *maxChars,
 		mboxes:     mboxes,
 		metrics:    newMetrics(),
+		creds:      creds,
+		credsErr:   credsErr,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -95,6 +114,11 @@ func cmdServe(args []string) int {
 		slots[i] = mb.Slot
 	}
 	log.Printf("starting: mailboxes=%s folders=%s poll=%s socket=%s db=%s", strings.Join(slots, ","), strings.Join(d.folders, ","), d.poll, d.socketPath, *dbPath)
+	if d.creds != nil {
+		log.Printf("credential ledger: %s", *credDB)
+	} else {
+		log.Printf("credential ledger UNAVAILABLE: %s (alloc issues no password; cred_save and cred_get fail)", credsErr)
+	}
 
 	for _, mb := range mboxes {
 		go d.runPoller(ctx, mb)
@@ -318,6 +342,12 @@ func (d *daemon) dispatch(ctx context.Context, req Request) Response {
 		return d.opAlloc(req)
 	case "release":
 		return d.opRelease(req)
+	case "reopen":
+		return d.opReopen(req)
+	case "cred_save":
+		return d.opCredSave(req)
+	case "cred_get":
+		return d.opCredGet(req)
 	default:
 		return Response{Error: "unknown op " + req.Op}
 	}
@@ -349,6 +379,12 @@ func (d *daemon) filterFor(req Request) (Filter, error) {
 		if a.Tag != "" {
 			f.Tag = "+" + a.Tag
 		}
+		// A handle reads only mail stored after its allocation was made. For a
+		// fresh +tag nothing older can exist, so this changes nothing there. It
+		// keeps a reopened address, or a --no-plus lease of the bare address,
+		// from handing over mail that arrived before the caller asked for it
+		// (an old sign-up code instead of the login code just requested).
+		f.IngestedSince = a.CreatedAt
 	}
 	return f, nil
 }
@@ -418,10 +454,7 @@ func (d *daemon) opAlloc(req Request) Response {
 		return Response{Error: "mailbox " + slot + " is not configured"}
 	}
 	handle := randToken(8)
-	ttl := time.Duration(req.TTLSec) * time.Second
-	if ttl <= 0 {
-		ttl = 15 * time.Minute
-	}
+	ttl := allocTTL(req.TTLSec)
 	a := Allocation{Handle: handle, Mailbox: slot, State: "open", CreatedAt: time.Now(), TTL: ttl, NoPlus: req.NoPlus}
 	if req.NoPlus {
 		ok, err := d.store.AcquireLease(slot, handle, ttl)
@@ -439,7 +472,39 @@ func (d *daemon) opAlloc(req Request) Response {
 	if err := d.store.CreateAllocation(a); err != nil {
 		return Response{Error: "create allocation: " + err.Error()}
 	}
-	return Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag}
+	resp := Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag}
+	resp.Password, resp.Warning = d.mintCredential(a, req)
+	return resp
+}
+
+// mintCredential issues the password for a new allocation and records it in
+// the ledger before handing it out, so every password alloc gives an agent is
+// already kept. When the ledger is unavailable no password is issued and the
+// warning says so: a password nobody recorded is the problem the ledger solves.
+func (d *daemon) mintCredential(a Allocation, req Request) (password, warning string) {
+	if d.creds == nil {
+		return "", "no password issued: credential ledger unavailable (" + d.credsErr + "); a password you choose will not be recorded"
+	}
+	pw, err := generatePassword()
+	if err != nil {
+		return "", "no password issued: " + err.Error()
+	}
+	id, err := d.creds.Add(Credential{
+		Address:  a.Address,
+		Mailbox:  a.Mailbox,
+		Target:   strings.TrimSpace(req.Target),
+		Username: strings.TrimSpace(req.Username),
+		Password: pw,
+		Source:   credMinted,
+		Handle:   a.Handle,
+		Agent:    req.Agent,
+		Note:     strings.TrimSpace(req.Note),
+	})
+	if err != nil {
+		return "", "no password issued: record credential: " + err.Error()
+	}
+	log.Printf("cred minted id=%d agent=%s address=%s target=%q", id, agentLabel(req.Agent), a.Address, strings.TrimSpace(req.Target))
+	return pw, ""
 }
 
 func (d *daemon) opRelease(req Request) Response {
@@ -450,6 +515,126 @@ func (d *daemon) opRelease(req Request) Response {
 		return Response{Error: err.Error()}
 	}
 	return Response{OK: true}
+}
+
+// opReopen gives a new handle for an address on a configured mailbox, so an
+// account created with it can receive mail again (a login code, a password
+// reset) after the original handle was released or pruned. Like any handle, it
+// reads only mail stored after it was made. The bare mailbox address takes a
+// whole-mailbox lease, exactly as alloc --no-plus does.
+func (d *daemon) opReopen(req Request) Response {
+	addr := strings.TrimSpace(req.Address)
+	if addr == "" {
+		return Response{Error: "reopen requires --address A"}
+	}
+	mb, tag, ok := splitMailboxAddress(addr, d.mboxes)
+	if !ok {
+		return Response{Error: "address " + addr + " is not on a configured mailbox"}
+	}
+	if tag != "" && !validTag(tag) {
+		return Response{Error: "bad +tag in " + addr + ": only letters and digits are accepted"}
+	}
+	handle := randToken(8)
+	ttl := allocTTL(req.TTLSec)
+	a := Allocation{Handle: handle, Mailbox: mb.Slot, Tag: tag, State: "open", CreatedAt: time.Now(), TTL: ttl}
+	if tag == "" {
+		ok, err := d.store.AcquireLease(mb.Slot, handle, ttl)
+		if err != nil {
+			return Response{Error: "lease: " + err.Error()}
+		}
+		if !ok {
+			return Response{Error: "mailbox " + mb.Slot + " is already leased to another agent"}
+		}
+		a.NoPlus = true
+		a.Address = mb.Email
+	} else {
+		a.Address = plusTag(mb.Email, tag)
+	}
+	if err := d.store.CreateAllocation(a); err != nil {
+		return Response{Error: "create allocation: " + err.Error()}
+	}
+	return Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag}
+}
+
+// opCredSave appends a credential the caller used: a password the target set or
+// rejected the issued one for, a changed password, or an account made with no
+// mailotp address at all (any address or a bare username is accepted, so other
+// tools can use the ledger too). The reply omits the password the caller sent.
+func (d *daemon) opCredSave(req Request) Response {
+	if d.creds == nil {
+		return Response{Error: "credential ledger unavailable: " + d.credsErr}
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		return Response{Error: "cred_save requires a target (the site the account is on)"}
+	}
+	if req.Password == "" {
+		return Response{Error: "cred_save requires a password"}
+	}
+	addr := strings.TrimSpace(req.Address)
+	handle := strings.TrimSpace(req.Handle)
+	if addr == "" && handle != "" {
+		a, ok, err := d.store.GetAllocation(handle)
+		if err != nil {
+			return Response{Error: err.Error()}
+		}
+		if !ok {
+			return Response{Error: fmt.Sprintf("unknown handle %q (give the address instead)", handle)}
+		}
+		addr = a.Address
+	}
+	user := strings.TrimSpace(req.Username)
+	if addr == "" && user == "" {
+		return Response{Error: "cred_save requires an address, a handle or a username"}
+	}
+	cr := Credential{
+		Address:   addr,
+		Target:    target,
+		Username:  user,
+		Password:  req.Password,
+		Source:    credSaved,
+		Handle:    handle,
+		Agent:     req.Agent,
+		Note:      strings.TrimSpace(req.Note),
+		CreatedAt: time.Now(),
+	}
+	if mb, _, ok := splitMailboxAddress(addr, d.mboxes); ok {
+		cr.Mailbox = mb.Slot
+	}
+	id, err := d.creds.Add(cr)
+	if err != nil {
+		return Response{Error: "save credential: " + err.Error()}
+	}
+	cr.ID = id
+	log.Printf("cred saved id=%d agent=%s address=%s username=%q target=%q", id, agentLabel(req.Agent), addr, user, target)
+	v := credView(cr)
+	v.Password = ""
+	return Response{OK: true, Credentials: []CredView{v}}
+}
+
+// opCredGet reads ledger rows back, newest first. Every read is logged (who,
+// which filter, how many rows; never the password), so the operator can see
+// which agent took which credential.
+func (d *daemon) opCredGet(req Request) Response {
+	if d.creds == nil {
+		return Response{Error: "credential ledger unavailable: " + d.credsErr}
+	}
+	f := CredFilter{
+		Address:  strings.TrimSpace(req.Address),
+		Target:   strings.TrimSpace(req.Target),
+		Username: strings.TrimSpace(req.Username),
+		Limit:    req.Limit,
+	}
+	rows, err := d.creds.Find(f)
+	if err != nil {
+		return Response{Error: err.Error()}
+	}
+	log.Printf("cred read agent=%s address=%q target=%q username=%q rows=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, len(rows))
+	views := make([]CredView, 0, len(rows))
+	for _, r := range rows {
+		views = append(views, credView(r))
+	}
+	return Response{OK: true, Credentials: views}
 }
 
 func (d *daemon) opMailboxes() Response {
@@ -487,6 +672,15 @@ func (d *daemon) toViews(msgs []StoredMsg, maxChars int) []MsgView {
 }
 
 // --- small helpers ---
+
+// allocTTL is the lifetime of an allocation or lease: the requested seconds, or
+// 15 minutes when none were given.
+func allocTTL(sec int) time.Duration {
+	if sec <= 0 {
+		return 15 * time.Minute
+	}
+	return time.Duration(sec) * time.Second
+}
 
 func plusTag(addr, tag string) string {
 	at := strings.IndexByte(addr, '@')

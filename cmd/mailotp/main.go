@@ -9,8 +9,17 @@
 //	mailotp mailboxes             list the mailboxes and their sync state
 //	mailotp query   [filters]     search the local corpus, return at once
 //	mailotp fetch   [filters]     search and wait for a match to arrive
-//	mailotp alloc   --mailbox NN  reserve a unique +tag address for one sign-up
+//	mailotp alloc   --mailbox NN  reserve a unique +tag address for one sign-up,
+//	                              with a password already recorded in the ledger
 //	mailotp release --handle H    free an allocation (and any mailbox lease)
+//	mailotp reopen  --address A   a new handle for an address used before
+//	mailotp cred save|get         record or read back an account's credentials
+//
+// The credential ledger is what makes an account reusable after the sign-up:
+// alloc records the password it issues before printing it, cred save records
+// one the site set or that changed, cred get reads them back, and reopen lets
+// the account receive a login code or reset email again weeks later. It is a
+// separate SQLite file next to the shared secrets (see creds.go), never pruned.
 //
 // Filters are --mailbox, --from, --to, --subject, --body, --handle, --since and
 // --limit. The agent reads the one-time code or confirmation link out of the
@@ -48,6 +57,10 @@ func main() {
 		os.Exit(cmdAlloc(os.Args[2:]))
 	case "release":
 		os.Exit(cmdRelease(os.Args[2:]))
+	case "reopen":
+		os.Exit(cmdReopen(os.Args[2:]))
+	case "cred":
+		os.Exit(cmdCred(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 		os.Exit(0)
@@ -62,17 +75,26 @@ func usage() {
 	fmt.Fprint(os.Stderr, `mailotp - serve an ARTEX agent its sign-up emails from a controlled mailbox pool
 
 Usage:
-  mailotp serve   [--socket PATH] [--db PATH] [--poll 15s] [--folders INBOX,Spam]
+  mailotp serve   [--socket PATH] [--db PATH] [--cred-db PATH] [--poll 15s] [--folders INBOX,Spam]
   mailotp mailboxes
   mailotp query   [--mailbox NN] [--from s] [--to s] [--subject s] [--body s] [--handle H] [--since 15m] [--limit N] [--json]
   mailotp fetch   [same filters] [--wait 90] [--json]
-  mailotp alloc   --mailbox NN [--ttl 15m] [--no-plus] [--json]
+  mailotp alloc   --mailbox NN [--target SITE] [--username U] [--ttl 15m] [--no-plus] [--json]
   mailotp release --handle H
+  mailotp reopen  --address A [--ttl 15m] [--json]
+  mailotp cred save --target SITE (--address A | --handle H | --username U) (--password-stdin | --password P) [--note N]
+  mailotp cred get  [--address A] [--target SITE] [--username U] [--limit N] [--json]
 
 query/fetch/alloc/release are thin clients of the running 'mailotp serve' daemon;
 they read a local synced corpus and never open IMAP. For a shared mailbox under
 concurrency, alloc a +tag address and read your own message with fetch --handle H
 (or --to +<tag>). fetch --mailbox NN falls back to a direct IMAP read when the
 daemon is not running.
+
+alloc also prints a password, already recorded in the credential ledger: use it
+for the sign-up. If the site rejects it or sets another, record the one you used
+with cred save. To use the account again later, cred get gives the password and
+reopen gives a new handle for the same address (a handle only reads mail that
+arrives after it was made).
 `)
 }

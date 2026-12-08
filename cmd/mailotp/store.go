@@ -63,7 +63,11 @@ type Filter struct {
 	Body      string
 	Tag       string // substring that must appear in To or Delivered-To (from an allocation)
 	SinceTime time.Time
-	Limit     int
+	// IngestedSince keeps only messages the daemon stored at or after this
+	// time. It is measured on the daemon's own clock (ingested_at), unlike
+	// SinceTime, which reads the sender's Date header.
+	IngestedSince time.Time
+	Limit         int
 }
 
 const schema = `
@@ -183,6 +187,10 @@ func (s *Store) Query(f Filter) ([]StoredMsg, error) {
 	if !f.SinceTime.IsZero() {
 		where = append(where, "date >= ?")
 		args = append(args, f.SinceTime.Unix())
+	}
+	if !f.IngestedSince.IsZero() {
+		where = append(where, "ingested_at >= ?")
+		args = append(args, f.IngestedSince.Unix())
 	}
 	q := `SELECT id, mailbox, folder, uid, message_id, from_addr, to_addr, delivered_to, subject, date, body, ingested_at FROM messages`
 	if len(where) > 0 {
