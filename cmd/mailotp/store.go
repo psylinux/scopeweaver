@@ -235,9 +235,27 @@ type AddressActivity struct {
 	Mail        int
 	LastMailAt  time.Time
 	LastFrom    string
+	Kinds       map[string]int // every kept message, by kind (msgKind of its subject)
+	Recent      []MailEntry    // the newest messages, newest first, at most mailLogCap
 }
 
-// AddressActivity counts the allocations and stored messages of addr. The
+// MailEntry is one kept message as a listing shows it: when it came, the
+// sender's domain and its kind. Never the subject or the body, which can carry
+// a code or a link.
+type MailEntry struct {
+	At   time.Time
+	From string
+	Kind string
+}
+
+// mailLogCap bounds the per-message list of one address: cred list goes into
+// agents' context (RedAmon through the relay), and a bare mailbox address
+// matches every message of its mailbox through Delivered-To. Mail and Kinds
+// still count every message.
+const mailLogCap = 20
+
+// AddressActivity counts the allocations and stored messages of addr, and
+// classifies each message by its subject with the kinds fetch reports. The
 // address is matched as a substring of To or Delivered-To with instr, not LIKE,
 // so no character in it acts as a wildcard.
 func (s *Store) AddressActivity(addr string) (AddressActivity, error) {
@@ -250,22 +268,35 @@ func (s *Store) AddressActivity(addr string) (AddressActivity, error) {
 		return act, err
 	}
 	match := `(instr(lower(coalesce(to_addr,'')), ?) > 0 OR instr(lower(coalesce(delivered_to,'')), ?) > 0)`
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE `+match, addr, addr).Scan(&act.Mail); err != nil {
+	rows, err := s.db.Query(`SELECT coalesce(date,0), coalesce(from_addr,''), coalesce(subject,'') FROM messages WHERE `+
+		match+` ORDER BY date DESC, id DESC`, addr, addr)
+	if err != nil {
 		return act, err
 	}
-	if act.Mail > 0 {
+	defer rows.Close()
+	for rows.Next() {
 		var date int64
-		var from sql.NullString
-		err := s.db.QueryRow(`SELECT coalesce(date,0), from_addr FROM messages WHERE `+match+` ORDER BY date DESC, id DESC LIMIT 1`, addr, addr).Scan(&date, &from)
-		if err != nil {
+		var from, subject string
+		if err := rows.Scan(&date, &from, &subject); err != nil {
 			return act, err
 		}
+		e := MailEntry{From: senderDomain(from), Kind: msgKind(subject)}
 		if date > 0 {
-			act.LastMailAt = time.Unix(date, 0)
+			e.At = time.Unix(date, 0)
 		}
-		act.LastFrom = senderDomain(from.String)
+		if act.Mail == 0 {
+			act.LastMailAt, act.LastFrom = e.At, e.From
+		}
+		act.Mail++
+		if act.Kinds == nil {
+			act.Kinds = map[string]int{}
+		}
+		act.Kinds[e.Kind]++
+		if len(act.Recent) < mailLogCap {
+			act.Recent = append(act.Recent, e)
+		}
 	}
-	return act, nil
+	return act, rows.Err()
 }
 
 // senderDomain reduces a From header to the domain of its address, so a

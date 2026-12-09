@@ -74,7 +74,20 @@ type AccountView struct {
 	Mail         int    `json:"mail"`
 	LastMailAt   string `json:"last_mail_at,omitempty"`
 	LastMailFrom string `json:"last_mail_from,omitempty"` // sender domain only
-	Next         string `json:"next,omitempty"`           // filled in by the client: how to take the password
+	// MailKinds counts every kept message by kind (the kinds fetch reports:
+	// invite, reset, code, verify, login, alert, other). MailLog lists the
+	// newest ones, newest first, at most 20: when, sender domain, kind. Neither
+	// carries a subject or a body, which can hold a code or a link.
+	MailKinds map[string]int `json:"mail_kinds,omitempty"`
+	MailLog   []MailRef      `json:"mail_log,omitempty"`
+	Next      string         `json:"next,omitempty"` // filled in by the client: how to take the password
+}
+
+// MailRef is one kept message of an account, as cred list shows it.
+type MailRef struct {
+	At   string `json:"at,omitempty"`   // RFC 3339, UTC
+	From string `json:"from,omitempty"` // sender domain only
+	Kind string `json:"kind"`
 }
 
 // CredView is one credential ledger row as handed to the client.

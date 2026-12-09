@@ -435,7 +435,8 @@ const credListAbout = `mailotp cred list: the accounts, without passwords.
   mailotp cred list --target <site name>     every account on a site: mux finds https://dashboard.mux.com
   mailotp cred list --address <a>            one account
 
-Each comes with who made it, its role note and the mail kept for it. Then take one password:
+Each comes with who made it, its role note and the mail kept for it by kind (the kinds fetch
+reports: invite, reset, code, verify, login, alert, other). Then take one password:
 PW=$(mailotp cred get --address <a> --password-only)`
 
 func cmdCredList(args []string) int {
@@ -515,7 +516,7 @@ func printAccounts(accts []AccountView, asJSON bool) {
 		}
 		fmt.Printf("  note:   %s\n", note)
 		if a.Mail > 0 {
-			fmt.Printf("  mail:   %d kept, newest %s from %s\n", a.Mail, a.LastMailAt, a.LastMailFrom)
+			fmt.Printf("  mail:   %d kept (%s), newest %s from %s\n", a.Mail, kindSummary(a.MailKinds), a.LastMailAt, a.LastMailFrom)
 		} else if a.Address != "" {
 			fmt.Println("  mail:   none kept (mail is pruned after a few days; none at all for a new account means the sign-up may not have happened)")
 		}
@@ -833,4 +834,24 @@ func printMessages(msgs []MsgView, asJSON bool) {
 			fmt.Fprintln(os.Stderr, "[body cut; the code and links above come from the whole body. --max-chars shows more]")
 		}
 	}
+}
+
+// kindSummary shows kept mail by kind, in the order fetch matches kinds, for
+// example "reset 1, verify 2".
+func kindSummary(kinds map[string]int) string {
+	order := make([]string, 0, len(kindRules)+1)
+	for _, r := range kindRules {
+		order = append(order, r.kind)
+	}
+	order = append(order, "other")
+	var parts []string
+	for _, k := range order {
+		if n := kinds[k]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", k, n))
+		}
+	}
+	if len(parts) == 0 {
+		return "kinds not reported"
+	}
+	return strings.Join(parts, ", ")
 }

@@ -1001,6 +1001,14 @@ func (d *daemon) opCredList(req Request) Response {
 				v.LastMailAt = act.LastMailAt.UTC().Format(time.RFC3339)
 			}
 			v.LastMailFrom = act.LastFrom
+			v.MailKinds = act.Kinds
+			for _, e := range act.Recent {
+				r := MailRef{From: e.From, Kind: e.Kind}
+				if !e.At.IsZero() {
+					r.At = e.At.UTC().Format(time.RFC3339)
+				}
+				v.MailLog = append(v.MailLog, r)
+			}
 		}
 		views = append(views, v)
 	}
