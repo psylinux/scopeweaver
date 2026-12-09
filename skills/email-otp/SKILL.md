@@ -52,9 +52,12 @@ password of an account is changed only by the task that owns it.
 ## 1. Create and verify an account
 
 1. See what already exists: `mailotp cred list --target target.example`. Each account
-   shows `made: by taskN`, its `note` (role) and a `use:` line. Reuse one of your own
-   task's accounts when the test allows; never change the password of another task's
-   account, create your own.
+   shows `made: by taskN`, its `note` (role), the mail kept for it by kind
+   (`mail: 2 kept (reset 1, verify 1)`) and a `use:` line. A `reset` on an account you
+   are about to log into means its password may have changed: try the ledger's
+   password, and if the login fails, reset it and `cred save` the new one. Reuse one of
+   your own task's accounts when the test allows; never change the password of another
+   task's account, create your own.
 2. Reserve an address:
 
    ```
@@ -144,7 +147,8 @@ and read them back with `mailotp cred get --username tester01 --target <host> --
   `cred list` and `cred get` (`[]` when nothing matched), an object for `alloc`,
   `reopen` and `cred save`, and `{"ok": false, "op", "error", "fix"}` on failure. Each
   message has `kind`, `code`, `link`, `links`, `from_target` and `next`; `code` and
-  `link` are `null` when the mail has none.
+  `link` are `null` when the mail has none. `cred list` entries carry `mail_kinds`
+  (count per kind) and `mail_log` (the newest 20: `at`, `from`, `kind`).
 - Exit code `0`: done. `2`: nothing matched, or a missing flag. `1`: refused or a
   service error (read `fix`).
 - `alloc` printed a warning and no password: the ledger is down. Do not create an
