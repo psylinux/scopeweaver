@@ -48,7 +48,7 @@ func mustOK(t *testing.T, r Response) Response {
 
 func TestAllocIssuesARecordedPassword(t *testing.T) {
 	d := newTestDaemon(t, true)
-	r := mustOK(t, d.dispatch(context.Background(), Request{Op: "alloc", Mailbox: "01", Target: "https://site.example", Agent: "task7"}))
+	r := mustOK(t, d.dispatch(context.Background(), Request{Op: "alloc", Mailbox: "01", Target: "https://site.example", Agent: "task7", Note: "test account"}))
 	if r.Password == "" || r.Warning != "" {
 		t.Fatalf("alloc should issue a password with no warning, got password=%q warning=%q", r.Password, r.Warning)
 	}
@@ -67,7 +67,7 @@ func TestAllocIssuesARecordedPassword(t *testing.T) {
 
 func TestAllocWithoutLedgerIssuesNoPassword(t *testing.T) {
 	d := newTestDaemon(t, false)
-	r := mustOK(t, d.dispatch(context.Background(), Request{Op: "alloc", Mailbox: "01"}))
+	r := mustOK(t, d.dispatch(context.Background(), Request{Op: "alloc", Mailbox: "01", Target: "https://site.example", Note: "test account"}))
 	if r.Password != "" {
 		t.Fatal("no password may be issued when it cannot be recorded")
 	}
@@ -85,7 +85,7 @@ func TestAllocWithoutLedgerIssuesNoPassword(t *testing.T) {
 func TestCredSaveAndGet(t *testing.T) {
 	d := newTestDaemon(t, true)
 	ctx := context.Background()
-	a := mustOK(t, d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", Target: "https://site.example"}))
+	a := mustOK(t, d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", Target: "https://site.example", Note: "test account"}))
 
 	// The site rejected the issued password; the agent records the one it used,
 	// by handle (the daemon resolves the address).
@@ -136,7 +136,7 @@ func TestCredSaveValidation(t *testing.T) {
 func TestCredentialSurvivesReleaseAndPrune(t *testing.T) {
 	d := newTestDaemon(t, true)
 	ctx := context.Background()
-	a := mustOK(t, d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", Target: "https://site.example"}))
+	a := mustOK(t, d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", Target: "https://site.example", Note: "test account"}))
 	mustOK(t, d.dispatch(ctx, Request{Op: "release", Handle: a.Handle}))
 	// A negative bookkeeping TTL puts the cutoff in the future, so the released
 	// allocation is pruned now instead of in 7 days.
@@ -181,7 +181,7 @@ func TestReopenBareAddressTakesTheLease(t *testing.T) {
 	if r.Tag != "" || r.Address != "test01@example.com" {
 		t.Fatalf("bare address should reopen without a tag: %+v", r)
 	}
-	if x := d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", NoPlus: true}); x.Error == "" {
+	if x := d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", NoPlus: true, Target: "https://site.example", Note: "test account"}); x.Error == "" {
 		t.Fatal("the reopen lease should block another --no-plus allocation")
 	}
 }
@@ -201,7 +201,7 @@ func TestReopenRejects(t *testing.T) {
 func TestFreshAllocStillReadsItsMessage(t *testing.T) {
 	d := newTestDaemon(t, true)
 	ctx := context.Background()
-	a := mustOK(t, d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01"}))
+	a := mustOK(t, d.dispatch(ctx, Request{Op: "alloc", Mailbox: "01", Target: "https://site.example", Note: "test account"}))
 	mustInsert(t, d.store, StoredMsg{Mailbox: "01", Folder: "INBOX", UID: 9, From: "no-reply@site.example", To: a.Address, Subject: "Verify", Body: "code 333333", Date: time.Now().Add(-time.Minute)})
 	f := mustOK(t, d.dispatch(ctx, Request{Op: "fetch", Handle: a.Handle}))
 	if len(f.Messages) != 1 {

@@ -60,7 +60,8 @@ type AccountView struct {
 	LatestAgent  string `json:"latest_agent,omitempty"`
 	LatestAt     string `json:"latest_at"`
 	FirstAt      string `json:"first_at"`
-	Note         string `json:"note,omitempty"` // the newest non-empty note of the account
+	CreatedBy    string `json:"created_by,omitempty"` // the agent of the first row: who made the account
+	Note         string `json:"note,omitempty"`       // the newest non-empty note of the account
 	Mail         int    `json:"mail"`
 	LastMailAt   string `json:"last_mail_at,omitempty"`
 	LastMailFrom string `json:"last_mail_from,omitempty"` // sender domain only

@@ -160,9 +160,9 @@ func cmdAlloc(args []string) int {
 	mailbox := fs.String("mailbox", "", "mailbox slot to allocate from, e.g. 01 (required)")
 	ttl := fs.Duration("ttl", 15*time.Minute, "how long the allocation (and any lease) stays valid")
 	noPlus := fs.Bool("no-plus", false, "lease the whole mailbox instead of a +tag (for sites that reject +)")
-	target := fs.String("target", "", "the site you are signing up on, recorded with the issued password")
+	target := fs.String("target", "", "the site you are signing up on, https://<host> (required)")
 	username := fs.String("username", "", "the username you will use, when the site has one apart from the address")
-	note := fs.String("note", "", "free-text note recorded with the issued password")
+	note := fs.String("note", "", "what the account is for: '<role> of org <id>, <test>' (required)")
 	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
 	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
@@ -172,6 +172,10 @@ func cmdAlloc(args []string) int {
 	slot := normalizeSlot(*mailbox)
 	if slot == "" {
 		fmt.Fprintln(os.Stderr, "mailotp alloc: --mailbox NN is required")
+		return 2
+	}
+	if strings.TrimSpace(*target) == "" || strings.TrimSpace(*note) == "" {
+		fmt.Fprintln(os.Stderr, "mailotp alloc: "+allocNeedsTargetAndNote)
 		return 2
 	}
 	req := Request{Op: "alloc", Mailbox: slot, NoPlus: *noPlus, Target: *target, Username: *username, Note: *note, Agent: resolveAgent(*agent)}
@@ -192,9 +196,7 @@ func cmdAlloc(args []string) int {
 		fmt.Fprintf(os.Stderr, "sign up with the address above, then: mailotp fetch --handle %s --wait 90\n", resp.Handle)
 		if resp.Password != "" {
 			fmt.Fprintf(os.Stderr, "use the password above, it is already recorded. If the site rejects it or sets another, record the one you used:\n  mailotp cred save --address %s --target <site> --password-stdin\n", resp.Address)
-			if strings.TrimSpace(*note) == "" {
-				fmt.Fprintf(os.Stderr, "say what the account is for (role, organisation, which test), so it can be found again:\n  mailotp cred save --address %s --target <site> --note '<role> of org <id>, <test>'\n", resp.Address)
-			}
+			fmt.Fprintf(os.Stderr, "when the account's role changes, record it: mailotp cred save --address %s --target <site> --note '<new role>'\n", resp.Address)
 		}
 	}
 	return 0
@@ -416,6 +418,9 @@ func printAccounts(accts []AccountView, asJSON bool) {
 			who += " (username " + a.Username + ")"
 		}
 		fmt.Printf("%s on %s\n", who, a.Target)
+		if a.CreatedBy != "" {
+			fmt.Printf("  made:   by %s at %s\n", a.CreatedBy, a.FirstAt)
+		}
 		by := ""
 		if a.LatestAgent != "" {
 			by = " by " + a.LatestAgent

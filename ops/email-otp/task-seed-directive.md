@@ -64,6 +64,11 @@ Writing an account's password into a finding, evidence, report, note or message 
 
 ## History
 
+- **2026-12-09, a target and a note on every account**: a running task kept creating
+  accounts with no note after the role notes were introduced, so `alloc` now refuses to
+  run without `--target` and `--note` (the goal and constraints already ask for both),
+  and `cred list` shows who made each account (`made: by taskN`). Change record:
+  `programs/_ops/artex/2026-12-09-mailotp-note-required/` in the bug bounty tree.
 - **2026-12-09, accounts that can be found again**: on one site (Mux) a task had made
   eight accounts, six with no note, three that never received mail, and two more
   addresses were reopened or allocated with no ledger row. `cred list` (accounts

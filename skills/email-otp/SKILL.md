@@ -26,8 +26,10 @@ command is a local call to a background service.
    one.
 2. **Always pass `--target https://<host>`** (scheme and host of the site, no path)
    to `alloc` and `cred save`, so the account can be found again by its site.
+   `alloc` refuses to run without it.
 3. **Say what each account is for with `--note`**: its role, its organisation and the
-   test, e.g. `--note 'owner of org 4f2a, IDOR A side'`. Give it on `alloc`; when the
+   test, e.g. `--note 'owner of org 4f2a, IDOR A side'`. `alloc` refuses to run
+   without a note. When the
    role changes (invited, promoted, removed) record the new one with `cred save
    --note` alone, no password needed. A site with five accounts and no notes cannot
    be re-tested.
@@ -67,15 +69,18 @@ command is a local call to a background service.
    ```
    ```
    psylinux.hackerone.test01+95bb6638@gmail.com on https://target.example
+     made:   by task24 at 2026-12-08T22:34:34Z
      latest: id 12, minted by task24 at 2026-12-08T22:34:34Z (1 row(s) since 2026-12-08T22:34:34Z)
      note:   owner of org 4f2a, IDOR A side
      mail:   3 kept, newest 2026-12-08T22:35:10Z from target.example
    ```
-   `minted by task24` is the task that made it. Reuse an account of your own task
+   `made: by task24` is the task that made it. Reuse an account of your own task
    when the test allows it. Do not change the password of an account another task
    made: create your own. Exit code `2` (`no account matched`) means there is none
    yet. `note: (none: role unknown)` is an account nobody described: if it is yours,
-   describe it now (step 6).
+   describe it now (step 6). A note that starts with `auto` was written by the
+   operators from facts (who made it, its mail, the findings that name it); it does
+   not know the role either.
 
 2. Reserve an address, naming the site and what the account is for:
 
@@ -223,8 +228,10 @@ This is the same for you in a later step, for another task and for the re-tester
 - `fetch` exits `2`: nothing arrived within `--wait`. Make sure the site really sent
   the email (and, for an earlier account, that you ran `reopen` **before**
   triggering it), then retry with a longer `--wait`.
+- `alloc` answers "alloc needs a target ... and a note": add `--target https://<host>`
+  and `--note '<role> of org <id>, <test>'` and run it again.
 - A site rejects `+` in the address: `mailotp alloc --mailbox 01 --no-plus --target
-  https://<host>` leases the bare address and holds the whole mailbox until you
+  https://<host> --note '<role>, <test>'` leases the bare address and holds the whole mailbox until you
   `release`. Release it as soon as the email step is done.
 
 ## Searching the mailboxes
@@ -267,10 +274,10 @@ is not evidence that you triggered it.
 
 - `--handle H`: read only the mail of an `alloc` or `reopen` handle.
 - `--target <site>` (alloc, cred save): the site the account is on, as
-  `https://<host>`. On `cred get` and `cred list` it is a case-insensitive substring.
+  `https://<host>`; required on `alloc`. On `cred get` and `cred list` it is a case-insensitive substring.
 - `--username <name>` (alloc, cred save, cred get, cred list): the account's username.
 - `--note <text>` (alloc, cred save): the account's role, organisation and test, and
-  why the password changed. On `cred save` with no password it annotates the
+  why the password changed; required on `alloc`. On `cred save` with no password it annotates the
   recorded password.
 - `--force` (reopen): only to recover an account made before 2026-12-08; logged.
 - `--mailbox NN`: `01` or `02`.

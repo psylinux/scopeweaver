@@ -446,6 +446,12 @@ func (d *daemon) recordRead(op, agent string, n int) {
 	}
 }
 
+// allocNeedsTargetAndNote is the refusal of an alloc without a site or a note: an account
+// without them cannot be found again with cred list, so its password is as good as lost.
+const allocNeedsTargetAndNote = "alloc needs a target (the site, https://<host>) and a note (what the account is for: " +
+	"'<role> of org <id>, <test>'), so the account and its password can be found again. " +
+	"CLI: mailotp alloc --mailbox 01 --target https://<host> --note '<role> of org <id>, <test>'"
+
 func (d *daemon) opAlloc(req Request) Response {
 	slot := normalizeSlotOrEmpty(req.Mailbox)
 	if slot == "" {
@@ -454,6 +460,10 @@ func (d *daemon) opAlloc(req Request) Response {
 	addr := mailboxAddress(slot)
 	if addr == "" {
 		return Response{Error: "mailbox " + slot + " is not configured"}
+	}
+	if strings.TrimSpace(req.Target) == "" || strings.TrimSpace(req.Note) == "" {
+		log.Printf("alloc REFUSED agent=%s mailbox=%s: target=%q note=%q", agentLabel(req.Agent), slot, strings.TrimSpace(req.Target), strings.TrimSpace(req.Note))
+		return Response{Error: allocNeedsTargetAndNote}
 	}
 	handle := randToken(8)
 	ttl := allocTTL(req.TTLSec)
@@ -744,7 +754,7 @@ func (d *daemon) opCredList(req Request) Response {
 		l := a.Latest
 		v := AccountView{
 			Address: l.Address, Username: l.Username, Target: l.Target, Mailbox: l.Mailbox,
-			Rows: a.Rows, LatestID: l.ID, LatestSource: l.Source, LatestAgent: l.Agent,
+			Rows: a.Rows, LatestID: l.ID, LatestSource: l.Source, LatestAgent: l.Agent, CreatedBy: a.CreatedBy,
 			LatestAt: l.CreatedAt.UTC().Format(time.RFC3339), FirstAt: a.FirstAt.UTC().Format(time.RFC3339),
 			Note: a.Note,
 		}

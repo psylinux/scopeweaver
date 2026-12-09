@@ -213,10 +213,11 @@ func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
 // with no address, one username) on one target. Latest is the newest row with
 // its password cleared; Note is the newest non-empty note.
 type Account struct {
-	Latest  Credential
-	Rows    int
-	FirstAt time.Time
-	Note    string
+	Latest    Credential
+	Rows      int
+	FirstAt   time.Time
+	Note      string
+	CreatedBy string // the agent of the account's first row: who made it
 }
 
 // accountScanCap bounds how many rows one listing reads.
@@ -272,6 +273,7 @@ func (c *CredStore) Accounts(f CredFilter) ([]Account, error) {
 		a := &out[i]
 		a.Rows++
 		a.FirstAt = cr.CreatedAt
+		a.CreatedBy = cr.Agent // rows come newest first, so the last one seen is the oldest
 		if a.Note == "" {
 			a.Note = cr.Note
 		}
