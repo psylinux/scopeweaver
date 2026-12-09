@@ -192,6 +192,9 @@ func cmdAlloc(args []string) int {
 		fmt.Fprintf(os.Stderr, "sign up with the address above, then: mailotp fetch --handle %s --wait 90\n", resp.Handle)
 		if resp.Password != "" {
 			fmt.Fprintf(os.Stderr, "use the password above, it is already recorded. If the site rejects it or sets another, record the one you used:\n  mailotp cred save --address %s --target <site> --password-stdin\n", resp.Address)
+			if strings.TrimSpace(*note) == "" {
+				fmt.Fprintf(os.Stderr, "say what the account is for (role, organisation, which test), so it can be found again:\n  mailotp cred save --address %s --target <site> --note '<role> of org <id>, <test>'\n", resp.Address)
+			}
 		}
 	}
 	return 0
@@ -227,8 +230,9 @@ func printAllocation(cmd string, resp Response, asJSON bool) {
 
 func cmdReopen(args []string) int {
 	fs := flag.NewFlagSet("reopen", flag.ContinueOnError)
-	address := fs.String("address", "", "an address used before, e.g. one alloc issued (required)")
+	address := fs.String("address", "", "an address alloc issued before (required); one mailotp has no record of is refused")
 	ttl := fs.Duration("ttl", 15*time.Minute, "how long the new handle (and any lease) stays valid")
+	force := fs.Bool("force", false, "reopen an address mailotp has no record of: only for an account made before the credential ledger (logged)")
 	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
 	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
@@ -239,7 +243,7 @@ func cmdReopen(args []string) int {
 		fmt.Fprintln(os.Stderr, "mailotp reopen: --address A is required")
 		return 2
 	}
-	req := Request{Op: "reopen", Address: *address, Agent: resolveAgent(*agent)}
+	req := Request{Op: "reopen", Address: *address, Force: *force, Agent: resolveAgent(*agent)}
 	if *ttl > 0 {
 		req.TTLSec = int(ttl.Seconds())
 	}
@@ -254,15 +258,20 @@ func cmdReopen(args []string) int {
 	}
 	printAllocation("reopen", resp, *asJSON)
 	if !*asJSON {
-		fmt.Fprintf(os.Stderr, "trigger the email on the site, then: mailotp fetch --handle %s --wait 90\nthe recorded password: mailotp cred get --address %s\n", resp.Handle, resp.Address)
+		fmt.Fprintf(os.Stderr, "trigger the email on the site, then: mailotp fetch --handle %s --wait 90\n", resp.Handle)
+		if resp.Warning == "" {
+			fmt.Fprintf(os.Stderr, "the recorded password: mailotp cred get --address %s --limit 1\n", resp.Address)
+		} else {
+			fmt.Fprintf(os.Stderr, "after a password reset, record the new one: mailotp cred save --address %s --target <site> --password-stdin --note '<role>, reset'\n", resp.Address)
+		}
 	}
 	return 0
 }
 
-// cmdCred dispatches `mailotp cred save` and `mailotp cred get`.
+// cmdCred dispatches `mailotp cred save`, `cred get` and `cred list`.
 func cmdCred(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "mailotp cred: save or get")
+		fmt.Fprintln(os.Stderr, "mailotp cred: save, get or list")
 		return 2
 	}
 	switch args[0] {
@@ -270,8 +279,10 @@ func cmdCred(args []string) int {
 		return cmdCredSave(args[1:])
 	case "get":
 		return cmdCredGet(args[1:])
+	case "list":
+		return cmdCredList(args[1:])
 	default:
-		fmt.Fprintf(os.Stderr, "mailotp cred: unknown subcommand %q (save or get)\n", args[0])
+		fmt.Fprintf(os.Stderr, "mailotp cred: unknown subcommand %q (save, get or list)\n", args[0])
 		return 2
 	}
 }
@@ -284,7 +295,7 @@ func cmdCredSave(args []string) int {
 	username := fs.String("username", "", "the username, when the site has one apart from the address")
 	password := fs.String("password", "", "the password (prefer --password-stdin: a flag value shows in process lists)")
 	fromStdin := fs.Bool("password-stdin", false, "read the password from the first line of stdin")
-	note := fs.String("note", "", "free-text note, e.g. why the password changed")
+	note := fs.String("note", "", "free-text note: the account's role and organisation, or why the password changed. A note with no password annotates the recorded one")
 	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
 	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
@@ -295,6 +306,7 @@ func cmdCredSave(args []string) int {
 		fmt.Fprintln(os.Stderr, "mailotp cred save: --target is required")
 		return 2
 	}
+	noteOnly := *password == "" && !*fromStdin && strings.TrimSpace(*note) != ""
 	if *address == "" && *handle == "" && *username == "" {
 		fmt.Fprintln(os.Stderr, "mailotp cred save: give --address, --handle or --username")
 		return 2
@@ -312,8 +324,8 @@ func cmdCredSave(args []string) int {
 		}
 		pw = strings.TrimRight(line, "\r\n")
 	}
-	if pw == "" {
-		fmt.Fprintln(os.Stderr, "mailotp cred save: a password is required (--password-stdin or --password)")
+	if pw == "" && !noteOnly {
+		fmt.Fprintln(os.Stderr, "mailotp cred save: a password is required (--password-stdin or --password), or a --note alone to annotate the recorded one")
 		return 2
 	}
 	req := Request{
@@ -343,8 +355,84 @@ func cmdCredSave(args []string) int {
 	if who == "" {
 		who = v.Username
 	}
+	if v.Source == credNoted {
+		fmt.Printf("noted credential %d for %s on %s (same password, new note)\n", v.ID, who, v.Target)
+		return 0
+	}
 	fmt.Printf("saved credential %d for %s on %s\n", v.ID, who, v.Target)
 	return 0
+}
+
+func cmdCredList(args []string) int {
+	fs := flag.NewFlagSet("cred list", flag.ContinueOnError)
+	address := fs.String("address", "", "one address")
+	target := fs.String("target", "", "the site, matched as a substring (mux.com finds https://api.mux.com)")
+	username := fs.String("username", "", "the username")
+	limit := fs.Int("limit", 50, "maximum accounts to list, newest first")
+	agent := fs.String("agent", "", "caller identity (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
+	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *address == "" && *target == "" && *username == "" {
+		fmt.Fprintln(os.Stderr, "mailotp cred list: give --target, --address or --username")
+		return 2
+	}
+	req := Request{Op: "cred_list", Address: *address, Target: *target, Username: *username, Limit: *limit, Agent: resolveAgent(*agent)}
+	resp, err := roundtrip(*socket, req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mailotp cred list: %v\n", err)
+		return 1
+	}
+	if resp.Error != "" {
+		fmt.Fprintf(os.Stderr, "mailotp cred list: %s\n", resp.Error)
+		return 1
+	}
+	if len(resp.Accounts) == 0 {
+		fmt.Fprintln(os.Stderr, "mailotp cred list: no account matched")
+		return 2
+	}
+	printAccounts(resp.Accounts, *asJSON)
+	return 0
+}
+
+// printAccounts prints a cred list reply: one block per account, newest first,
+// with no password in it.
+func printAccounts(accts []AccountView, asJSON bool) {
+	if asJSON {
+		b, _ := json.Marshal(accts)
+		fmt.Println(string(b))
+		return
+	}
+	for i, a := range accts {
+		if i > 0 {
+			fmt.Println()
+		}
+		who := a.Address
+		if who == "" {
+			who = "username " + a.Username
+		} else if a.Username != "" {
+			who += " (username " + a.Username + ")"
+		}
+		fmt.Printf("%s on %s\n", who, a.Target)
+		by := ""
+		if a.LatestAgent != "" {
+			by = " by " + a.LatestAgent
+		}
+		fmt.Printf("  latest: id %d, %s%s at %s (%d row(s) since %s)\n", a.LatestID, a.LatestSource, by, a.LatestAt, a.Rows, a.FirstAt)
+		note := a.Note
+		if note == "" {
+			note = "(none: role unknown)"
+		}
+		fmt.Printf("  note:   %s\n", note)
+		if a.Mail > 0 {
+			fmt.Printf("  mail:   %d kept, newest %s from %s\n", a.Mail, a.LastMailAt, a.LastMailFrom)
+		} else if a.Address != "" {
+			fmt.Println("  mail:   none kept (mail is pruned after a few days; none at all for a new account means the sign-up may not have happened)")
+		}
+	}
+	fmt.Fprintln(os.Stderr, "\npasswords are not listed. Take the one you need: mailotp cred get --address <address> --limit 1")
 }
 
 func cmdCredGet(args []string) int {

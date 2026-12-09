@@ -34,6 +34,7 @@ import (
 const (
 	credMinted = "minted" // issued by alloc together with the address
 	credSaved  = "saved"  // recorded by the caller with cred save
+	credNoted  = "noted"  // cred save with only a note: the newest password again, with the note
 )
 
 // CredStore is the append-only credential ledger.
@@ -129,7 +130,7 @@ func (c *CredStore) Add(cr Credential) (int64, error) {
 	if cr.Password == "" {
 		return 0, errors.New("a password is required")
 	}
-	if cr.Source != credMinted && cr.Source != credSaved {
+	if cr.Source != credMinted && cr.Source != credSaved && cr.Source != credNoted {
 		return 0, fmt.Errorf("bad credential source %q", cr.Source)
 	}
 	if cr.Address == "" && cr.Username == "" {
@@ -150,8 +151,9 @@ func (c *CredStore) Add(cr Credential) (int64, error) {
 	return res.LastInsertId()
 }
 
-// Find returns the rows matching f, newest first.
-func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
+// whereFor turns a filter into a WHERE clause and its arguments. At least one of
+// address, target or username is required.
+func (f CredFilter) whereFor() (string, []any, error) {
 	var where []string
 	var args []any
 	if f.Address != "" {
@@ -167,7 +169,16 @@ func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
 		args = append(args, f.Target)
 	}
 	if len(where) == 0 {
-		return nil, errors.New("give an address, a target or a username")
+		return "", nil, errors.New("give an address, a target or a username")
+	}
+	return strings.Join(where, " AND "), args, nil
+}
+
+// Find returns the rows matching f, newest first.
+func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
+	where, args, err := f.whereFor()
+	if err != nil {
+		return nil, err
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -177,7 +188,7 @@ func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
 		limit = 200
 	}
 	q := `SELECT id, address, mailbox, target, username, password, source, handle, agent, note, created_at
-	      FROM credentials WHERE ` + strings.Join(where, " AND ") + ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	      FROM credentials WHERE ` + where + ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := c.db.Query(q, args...)
 	if err != nil {
@@ -194,6 +205,76 @@ func (c *CredStore) Find(f CredFilter) ([]Credential, error) {
 		}
 		cr.CreatedAt = time.Unix(created, 0)
 		out = append(out, cr)
+	}
+	return out, rows.Err()
+}
+
+// Account is the ledger's view of one account: the rows of one address (or,
+// with no address, one username) on one target. Latest is the newest row with
+// its password cleared; Note is the newest non-empty note.
+type Account struct {
+	Latest  Credential
+	Rows    int
+	FirstAt time.Time
+	Note    string
+}
+
+// accountScanCap bounds how many rows one listing reads.
+const accountScanCap = 5000
+
+// Accounts groups the rows matching f into accounts, the account with the
+// newest row first, at most f.Limit accounts (default 50, at most 200). It never
+// reads the password column.
+func (c *CredStore) Accounts(f CredFilter) ([]Account, error) {
+	where, args, err := f.whereFor()
+	if err != nil {
+		return nil, err
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	q := `SELECT id, address, mailbox, target, username, source, agent, note, created_at
+	      FROM credentials WHERE ` + where + ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	args = append(args, accountScanCap)
+	rows, err := c.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	index := map[string]int{}
+	for rows.Next() {
+		var cr Credential
+		var created int64
+		if err := rows.Scan(&cr.ID, &cr.Address, &cr.Mailbox, &cr.Target, &cr.Username,
+			&cr.Source, &cr.Agent, &cr.Note, &created); err != nil {
+			return nil, err
+		}
+		cr.CreatedAt = time.Unix(created, 0)
+		who := strings.ToLower(cr.Address)
+		if who == "" {
+			who = "user:" + strings.ToLower(cr.Username)
+		}
+		key := who + "\x00" + strings.ToLower(cr.Target)
+		i, seen := index[key]
+		if !seen {
+			if len(out) >= limit {
+				continue
+			}
+			index[key] = len(out)
+			out = append(out, Account{Latest: cr, Note: cr.Note})
+			i = len(out) - 1
+		}
+		a := &out[i]
+		a.Rows++
+		a.FirstAt = cr.CreatedAt
+		if a.Note == "" {
+			a.Note = cr.Note
+		}
 	}
 	return out, rows.Err()
 }

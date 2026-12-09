@@ -79,10 +79,12 @@ Usage:
   mailotp mailboxes
   mailotp query   [--mailbox NN] [--from s] [--to s] [--subject s] [--body s] [--handle H] [--since 15m] [--limit N] [--json]
   mailotp fetch   [same filters] [--wait 90] [--json]
-  mailotp alloc   --mailbox NN [--target SITE] [--username U] [--ttl 15m] [--no-plus] [--json]
+  mailotp alloc   --mailbox NN [--target SITE] [--username U] [--note N] [--ttl 15m] [--no-plus] [--json]
   mailotp release --handle H
-  mailotp reopen  --address A [--ttl 15m] [--json]
+  mailotp reopen  --address A [--ttl 15m] [--force] [--json]
   mailotp cred save --target SITE (--address A | --handle H | --username U) (--password-stdin | --password P) [--note N]
+  mailotp cred save --target SITE (--address A | --handle H | --username U) --note N     (annotate the recorded password)
+  mailotp cred list [--address A] [--target SITE] [--username U] [--limit N] [--json]   (accounts, no passwords)
   mailotp cred get  [--address A] [--target SITE] [--username U] [--limit N] [--json]
 
 query/fetch/alloc/release are thin clients of the running 'mailotp serve' daemon;
@@ -93,8 +95,11 @@ daemon is not running.
 
 alloc also prints a password, already recorded in the credential ledger: use it
 for the sign-up. If the site rejects it or sets another, record the one you used
-with cred save. To use the account again later, cred get gives the password and
-reopen gives a new handle for the same address (a handle only reads mail that
-arrives after it was made).
+with cred save. Say what each account is for with --note (role, organisation,
+which test), at alloc or later with cred save --note alone. To use an account
+again later, cred list shows the accounts on a site without passwords, cred get
+gives the password of the one you pick, and reopen gives a new handle for the
+same address (a handle only reads mail that arrives after it was made). reopen
+refuses an address mailotp never issued.
 `)
 }

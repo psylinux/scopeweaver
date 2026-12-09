@@ -348,6 +348,8 @@ func (d *daemon) dispatch(ctx context.Context, req Request) Response {
 		return d.opCredSave(req)
 	case "cred_get":
 		return d.opCredGet(req)
+	case "cred_list":
+		return d.opCredList(req)
 	default:
 		return Response{Error: "unknown op " + req.Op}
 	}
@@ -474,6 +476,11 @@ func (d *daemon) opAlloc(req Request) Response {
 	}
 	resp := Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag}
 	resp.Password, resp.Warning = d.mintCredential(a, req)
+	issued := "issued"
+	if resp.Password == "" {
+		issued = "NONE"
+	}
+	log.Printf("alloc agent=%s mailbox=%s handle=%s address=%s target=%q password=%s", agentLabel(req.Agent), slot, handle, a.Address, strings.TrimSpace(req.Target), issued)
 	return resp
 }
 
@@ -483,10 +490,12 @@ func (d *daemon) opAlloc(req Request) Response {
 // warning says so: a password nobody recorded is the problem the ledger solves.
 func (d *daemon) mintCredential(a Allocation, req Request) (password, warning string) {
 	if d.creds == nil {
+		log.Printf("cred mint FAILED agent=%s address=%s: ledger unavailable: %s", agentLabel(req.Agent), a.Address, d.credsErr)
 		return "", "no password issued: credential ledger unavailable (" + d.credsErr + "); a password you choose will not be recorded"
 	}
 	pw, err := generatePassword()
 	if err != nil {
+		log.Printf("cred mint FAILED agent=%s address=%s: %v", agentLabel(req.Agent), a.Address, err)
 		return "", "no password issued: " + err.Error()
 	}
 	id, err := d.creds.Add(Credential{
@@ -501,6 +510,7 @@ func (d *daemon) mintCredential(a Allocation, req Request) (password, warning st
 		Note:     strings.TrimSpace(req.Note),
 	})
 	if err != nil {
+		log.Printf("cred mint FAILED agent=%s address=%s: record credential: %v", agentLabel(req.Agent), a.Address, err)
 		return "", "no password issued: record credential: " + err.Error()
 	}
 	log.Printf("cred minted id=%d agent=%s address=%s target=%q", id, agentLabel(req.Agent), a.Address, strings.TrimSpace(req.Target))
@@ -534,6 +544,31 @@ func (d *daemon) opReopen(req Request) Response {
 	if tag != "" && !validTag(tag) {
 		return Response{Error: "bad +tag in " + addr + ": only letters and digits are accepted"}
 	}
+	// A +tag address is reopened only when mailotp has a record of it: a ledger
+	// row, an earlier allocation or mail that reached it. Otherwise the address
+	// was never issued (an agent made it up), and a handle on it would let an
+	// account exist that the ledger knows nothing about. Force overrides this
+	// for an account made before the ledger, whose mail has been pruned.
+	basis, warning := "mailbox", ""
+	if tag != "" {
+		addr := plusTag(mb.Email, tag)
+		var err error
+		basis, err = d.addressBasis(addr)
+		if err != nil {
+			return Response{Error: "check address: " + err.Error()}
+		}
+		if basis == "" {
+			if !req.Force {
+				log.Printf("reopen REFUSED agent=%s address=%s: never issued, no ledger row, no allocation, no mail", agentLabel(req.Agent), addr)
+				return Response{Error: "mailotp has no record of " + addr + " (no ledger row, no allocation, no mail): it was never issued. " +
+					"For a new account use alloc. To recover an account made before the ledger, reopen --force (logged)"}
+			}
+			basis = "FORCED"
+		}
+		if basis != "ledger" {
+			warning = "no password is recorded for " + addr + ": once you know the one the account uses (after a reset, say), record it with cred save"
+		}
+	}
 	handle := randToken(8)
 	ttl := allocTTL(req.TTLSec)
 	a := Allocation{Handle: handle, Mailbox: mb.Slot, Tag: tag, State: "open", CreatedAt: time.Now(), TTL: ttl}
@@ -553,7 +588,34 @@ func (d *daemon) opReopen(req Request) Response {
 	if err := d.store.CreateAllocation(a); err != nil {
 		return Response{Error: "create allocation: " + err.Error()}
 	}
-	return Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag}
+	log.Printf("reopen agent=%s handle=%s address=%s basis=%s", agentLabel(req.Agent), handle, a.Address, basis)
+	return Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag, Warning: warning}
+}
+
+// addressBasis says why mailotp knows addr: "ledger" (a credential row),
+// "allocation" (an earlier alloc or reopen still in the corpus) or "mail" (a
+// stored message reached it). It returns "" when there is no record at all.
+func (d *daemon) addressBasis(addr string) (string, error) {
+	if d.creds != nil {
+		rows, err := d.creds.Find(CredFilter{Address: addr, Limit: 1})
+		if err != nil {
+			return "", err
+		}
+		if len(rows) > 0 {
+			return "ledger", nil
+		}
+	}
+	act, err := d.store.AddressActivity(addr)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case act.Allocations > 0:
+		return "allocation", nil
+	case act.Mail > 0:
+		return "mail", nil
+	}
+	return "", nil
 }
 
 // opCredSave appends a credential the caller used: a password the target set or
@@ -568,8 +630,9 @@ func (d *daemon) opCredSave(req Request) Response {
 	if target == "" {
 		return Response{Error: "cred_save requires a target (the site the account is on)"}
 	}
-	if req.Password == "" {
-		return Response{Error: "cred_save requires a password"}
+	note := strings.TrimSpace(req.Note)
+	if req.Password == "" && note == "" {
+		return Response{Error: "cred_save requires a password, or a note alone to annotate the recorded one"}
 	}
 	addr := strings.TrimSpace(req.Address)
 	handle := strings.TrimSpace(req.Handle)
@@ -595,8 +658,29 @@ func (d *daemon) opCredSave(req Request) Response {
 		Source:    credSaved,
 		Handle:    handle,
 		Agent:     req.Agent,
-		Note:      strings.TrimSpace(req.Note),
+		Note:      note,
 		CreatedAt: time.Now(),
+	}
+	if req.Password == "" {
+		// A note alone annotates the account: its newest password is recorded
+		// again with the note, so the caller never has to send the password.
+		prev, err := d.creds.Find(CredFilter{Address: addr, Username: user, Target: target, Limit: 1})
+		if err != nil {
+			return Response{Error: err.Error()}
+		}
+		if len(prev) == 0 {
+			who := addr
+			if who == "" {
+				who = user
+			}
+			return Response{Error: fmt.Sprintf("nothing is recorded for %s on %s to annotate: give the password with --password-stdin", who, target)}
+		}
+		cr.Password = prev[0].Password
+		cr.Source = credNoted
+		cr.Target = prev[0].Target
+		if cr.Username == "" {
+			cr.Username = prev[0].Username
+		}
 	}
 	if mb, _, ok := splitMailboxAddress(addr, d.mboxes); ok {
 		cr.Mailbox = mb.Slot
@@ -606,7 +690,7 @@ func (d *daemon) opCredSave(req Request) Response {
 		return Response{Error: "save credential: " + err.Error()}
 	}
 	cr.ID = id
-	log.Printf("cred saved id=%d agent=%s address=%s username=%q target=%q", id, agentLabel(req.Agent), addr, user, target)
+	log.Printf("cred %s id=%d agent=%s address=%s username=%q target=%q", cr.Source, id, agentLabel(req.Agent), addr, cr.Username, cr.Target)
 	v := credView(cr)
 	v.Password = ""
 	return Response{OK: true, Credentials: []CredView{v}}
@@ -635,6 +719,50 @@ func (d *daemon) opCredGet(req Request) Response {
 		views = append(views, credView(r))
 	}
 	return Response{OK: true, Credentials: views}
+}
+
+// opCredList lists the accounts matching a filter, one per address (or
+// username) and target, without any password: which accounts exist, who made
+// them, what they are for (the newest note) and whether the site ever wrote to
+// them. A caller then takes the one password it needs with cred_get.
+func (d *daemon) opCredList(req Request) Response {
+	if d.creds == nil {
+		return Response{Error: "credential ledger unavailable: " + d.credsErr}
+	}
+	f := CredFilter{
+		Address:  strings.TrimSpace(req.Address),
+		Target:   strings.TrimSpace(req.Target),
+		Username: strings.TrimSpace(req.Username),
+		Limit:    req.Limit,
+	}
+	accts, err := d.creds.Accounts(f)
+	if err != nil {
+		return Response{Error: err.Error()}
+	}
+	views := make([]AccountView, 0, len(accts))
+	for _, a := range accts {
+		l := a.Latest
+		v := AccountView{
+			Address: l.Address, Username: l.Username, Target: l.Target, Mailbox: l.Mailbox,
+			Rows: a.Rows, LatestID: l.ID, LatestSource: l.Source, LatestAgent: l.Agent,
+			LatestAt: l.CreatedAt.UTC().Format(time.RFC3339), FirstAt: a.FirstAt.UTC().Format(time.RFC3339),
+			Note: a.Note,
+		}
+		if l.Address != "" {
+			act, err := d.store.AddressActivity(l.Address)
+			if err != nil {
+				return Response{Error: err.Error()}
+			}
+			v.Mail = act.Mail
+			if !act.LastMailAt.IsZero() {
+				v.LastMailAt = act.LastMailAt.UTC().Format(time.RFC3339)
+			}
+			v.LastMailFrom = act.LastFrom
+		}
+		views = append(views, v)
+	}
+	log.Printf("cred list agent=%s address=%q target=%q username=%q accounts=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, len(views))
+	return Response{OK: true, Accounts: views}
 }
 
 func (d *daemon) opMailboxes() Response {

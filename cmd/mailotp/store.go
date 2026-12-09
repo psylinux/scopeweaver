@@ -223,6 +223,62 @@ func (s *Store) Query(f Filter) ([]StoredMsg, error) {
 	return out, rows.Err()
 }
 
+// AddressActivity is what the corpus still holds for one address: how many
+// allocations (alloc or reopen) it had and how much mail reached it. Both are
+// pruned (allocations 7 days after they were made, messages after
+// --retain-days), so zero only means "nothing recent".
+type AddressActivity struct {
+	Allocations int
+	Mail        int
+	LastMailAt  time.Time
+	LastFrom    string
+}
+
+// AddressActivity counts the allocations and stored messages of addr. The
+// address is matched as a substring of To or Delivered-To with instr, not LIKE,
+// so no character in it acts as a wildcard.
+func (s *Store) AddressActivity(addr string) (AddressActivity, error) {
+	var act AddressActivity
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	if addr == "" {
+		return act, nil
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM allocations WHERE lower(address) = ?`, addr).Scan(&act.Allocations); err != nil {
+		return act, err
+	}
+	match := `(instr(lower(coalesce(to_addr,'')), ?) > 0 OR instr(lower(coalesce(delivered_to,'')), ?) > 0)`
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE `+match, addr, addr).Scan(&act.Mail); err != nil {
+		return act, err
+	}
+	if act.Mail > 0 {
+		var date int64
+		var from sql.NullString
+		err := s.db.QueryRow(`SELECT coalesce(date,0), from_addr FROM messages WHERE `+match+` ORDER BY date DESC, id DESC LIMIT 1`, addr, addr).Scan(&date, &from)
+		if err != nil {
+			return act, err
+		}
+		if date > 0 {
+			act.LastMailAt = time.Unix(date, 0)
+		}
+		act.LastFrom = senderDomain(from.String)
+	}
+	return act, nil
+}
+
+// senderDomain reduces a From header to the domain of its address, so a
+// listing shows who wrote without the rest of the header.
+func senderDomain(from string) string {
+	from = strings.TrimSpace(from)
+	if i := strings.LastIndexByte(from, '<'); i >= 0 {
+		from = from[i+1:]
+	}
+	from = strings.TrimRight(from, "> \t")
+	if at := strings.LastIndexByte(from, '@'); at >= 0 {
+		return strings.ToLower(from[at+1:])
+	}
+	return ""
+}
+
 // MailboxStat is a per-mailbox summary for `mailotp mailboxes`.
 type MailboxStat struct {
 	Mailbox  string
