@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,6 +38,36 @@ type daemon struct {
 	metrics    *metrics
 	creds      *CredStore // credential ledger; nil when unavailable
 	credsErr   string     // why the ledger is unavailable, reported to callers
+
+	// readers remembers, per address, which agents read its mail lately, so a
+	// reply can warn when two agents read the same address at once (two codes
+	// asked for at the same time: the newest may answer the other agent).
+	readMu  sync.Mutex
+	readers map[string][]readMark
+}
+
+// readMark is one read of an address's mail by an agent.
+type readMark struct {
+	agent string
+	at    time.Time
+}
+
+// sharedReadWindow is how far back another agent's read of the same address
+// counts as concurrent.
+const sharedReadWindow = 15 * time.Minute
+
+// fixError is a refusal that names the command that fixes it.
+type fixError struct{ msg, fix string }
+
+func (e *fixError) Error() string { return e.msg }
+
+// errResp turns an error into a reply, with its fix when it has one.
+func errResp(err error) Response {
+	var fe *fixError
+	if errors.As(err, &fe) {
+		return Response{Error: fe.msg, Fix: fe.fix}
+	}
+	return Response{Error: err.Error()}
 }
 
 func cmdServe(args []string) int {
@@ -355,27 +387,54 @@ func (d *daemon) dispatch(ctx context.Context, req Request) Response {
 	}
 }
 
-// filterFor builds a store Filter from a request, resolving --handle to the
-// allocation's tag (or, for a whole-mailbox lease, to its mailbox).
-func (d *daemon) filterFor(req Request) (Filter, error) {
+// readScope is whose mail a read hands over: the address (empty for an
+// operator's mailbox-wide read) and the site its account is on, from the
+// ledger (empty when unknown).
+type readScope struct {
+	address string
+	target  string
+}
+
+// defaultAddressWindow is how far back fetch --address looks when no --since
+// is given: long enough for a code the site sent before the read started.
+const defaultAddressWindow = 15 * time.Minute
+
+// readNeedsAddress is the refusal of a read with no handle and no address. Many
+// agents share each mailbox at once, so a read without one would hand over
+// other tasks' mail (their codes, links and invites).
+var readNeedsAddress = &fixError{
+	msg: "a read needs your address (or a handle): a mailbox is shared by many agents at once, and without one you would get their mail",
+	fix: "mailotp fetch --address <the address you signed up with> --since 15m --wait 90",
+}
+
+// filterFor builds a store Filter from a request. A read is scoped to one
+// address: by --handle (mail stored after the handle was made) or by
+// --address (mail to that issued address within --since, 15 minutes by
+// default, so a code that arrived before the read is found too). A read with
+// neither, a whole mailbox, is for the operator only (--operator) and logged.
+func (d *daemon) filterFor(req Request, op string) (Filter, readScope, error) {
 	f := Filter{
-		Mailbox: normalizeSlotOrEmpty(req.Mailbox),
 		From:    req.From,
 		To:      req.To,
 		Subject: req.Subject,
 		Body:    req.Body,
 		Limit:   req.Limit,
 	}
-	if req.SinceSec > 0 {
-		f.SinceTime = time.Now().Add(-time.Duration(req.SinceSec) * time.Second)
-	}
-	if req.Handle != "" {
-		a, ok, err := d.store.GetAllocation(req.Handle)
+	var sc readScope
+	handle, address := strings.TrimSpace(req.Handle), strings.TrimSpace(req.Address)
+	switch {
+	case handle != "" && address != "":
+		return f, sc, &fixError{msg: "give --handle or --address, not both", fix: "mailotp fetch --address " + address + " --since 15m --wait 90"}
+	case handle != "":
+		a, ok, err := d.store.GetAllocation(handle)
 		if err != nil {
-			return f, err
+			return f, sc, err
 		}
 		if !ok {
-			return f, fmt.Errorf("unknown handle %q", req.Handle)
+			return f, sc, &fixError{
+				msg: fmt.Sprintf("unknown handle %q (handles are pruned a few days after they expire)", handle),
+				fix: "read by address instead: mailotp fetch --address <the account's address> --since 15m --wait 90",
+			}
 		}
 		f.Mailbox = a.Mailbox
 		if a.Tag != "" {
@@ -387,27 +446,84 @@ func (d *daemon) filterFor(req Request) (Filter, error) {
 		// from handing over mail that arrived before the caller asked for it
 		// (an old sign-up code instead of the login code just requested).
 		f.IngestedSince = a.CreatedAt
+		if req.SinceSec > 0 {
+			f.SinceTime = time.Now().Add(-time.Duration(req.SinceSec) * time.Second)
+		}
+		sc.address = a.Address
+	case address != "":
+		mb, tag, ok := splitMailboxAddress(address, d.mboxes)
+		if !ok {
+			return f, sc, &fixError{
+				msg: "address " + address + " is not on a mailotp mailbox",
+				fix: "mailotp cred list (the accounts you made, with their addresses)",
+			}
+		}
+		if tag == "" {
+			return f, sc, &fixError{
+				msg: address + " is a mailbox's own address: its mail is every agent's mail",
+				fix: "an account on the bare address is read through a lease: mailotp reopen --address " + address + ", then mailotp fetch --handle <h> --wait 90",
+			}
+		}
+		if !validTag(tag) {
+			return f, sc, errors.New("bad +tag in " + address + ": only letters and digits are accepted")
+		}
+		full := plusTag(mb.Email, tag)
+		basis, err := d.addressBasis(full)
+		if err != nil {
+			return f, sc, err
+		}
+		if basis == "" {
+			log.Printf("read REFUSED op=%s agent=%s address=%s: never issued", op, agentLabel(req.Agent), full)
+			return f, sc, &fixError{
+				msg: "mailotp never issued " + full + " (no ledger row, no allocation, no mail), so its mail is not read",
+				fix: "for a new account: mailotp alloc --mailbox 01 --target https://<host> --note '<role> of org <id>, <test>'",
+			}
+		}
+		f.Mailbox = mb.Slot
+		f.Tag = full // the whole address: +abc never matches +abcd
+		window := defaultAddressWindow
+		if req.SinceSec > 0 {
+			window = time.Duration(req.SinceSec) * time.Second
+		}
+		f.IngestedSince = time.Now().Add(-window)
+		sc.address = full
+	default:
+		if !req.Operator {
+			log.Printf("read REFUSED op=%s agent=%s mailbox=%q: no handle, no address", op, agentLabel(req.Agent), req.Mailbox)
+			return f, sc, readNeedsAddress
+		}
+		f.Mailbox = normalizeSlotOrEmpty(req.Mailbox)
+		if req.SinceSec > 0 {
+			f.SinceTime = time.Now().Add(-time.Duration(req.SinceSec) * time.Second)
+		}
+		log.Printf("read OPERATOR op=%s agent=%s mailbox=%q from=%q to=%q subject=%q since=%ds",
+			op, agentLabel(req.Agent), f.Mailbox, req.From, req.To, req.Subject, req.SinceSec)
 	}
-	return f, nil
+	if sc.address != "" && d.creds != nil {
+		if rows, err := d.creds.Find(CredFilter{Address: sc.address, Limit: 1}); err == nil && len(rows) > 0 {
+			sc.target = rows[0].Target
+		}
+	}
+	return f, sc, nil
 }
 
 func (d *daemon) opQuery(req Request) Response {
-	f, err := d.filterFor(req)
+	f, sc, err := d.filterFor(req, "query")
 	if err != nil {
-		return Response{Error: err.Error()}
+		return errResp(err)
 	}
 	msgs, err := d.store.Query(f)
 	if err != nil {
 		return Response{Error: err.Error()}
 	}
 	d.recordRead("query", req.Agent, len(msgs))
-	return Response{OK: true, Messages: d.toViews(msgs, req.MaxChars)}
+	return d.readReply(req, sc, msgs)
 }
 
 func (d *daemon) opFetch(ctx context.Context, req Request) Response {
-	f, err := d.filterFor(req)
+	f, sc, err := d.filterFor(req, "fetch")
 	if err != nil {
-		return Response{Error: err.Error()}
+		return errResp(err)
 	}
 	wait := time.Duration(req.WaitSec) * time.Second
 	start := time.Now()
@@ -419,17 +535,70 @@ func (d *daemon) opFetch(ctx context.Context, req Request) Response {
 		if err != nil {
 			return Response{Error: err.Error()}
 		}
-		if len(msgs) > 0 || wait <= 0 || time.Now().After(deadline) {
+		if len(msgs) > 0 || wait <= 0 || time.Now().After(deadline) || !sleepCtx(ctx, 2*time.Second) {
 			d.metrics.fetchWait.Observe(time.Since(start).Seconds())
 			d.recordRead("fetch", req.Agent, len(msgs))
-			return Response{OK: true, Messages: d.toViews(msgs, req.MaxChars)}
-		}
-		if !sleepCtx(ctx, 2*time.Second) {
-			d.metrics.fetchWait.Observe(time.Since(start).Seconds())
-			d.recordRead("fetch", req.Agent, len(msgs))
-			return Response{OK: true, Messages: d.toViews(msgs, req.MaxChars)}
+			return d.readReply(req, sc, msgs)
 		}
 	}
+}
+
+// readReply is the reply to a query or fetch: the messages with their kind,
+// code and link, the next step, and a warning when another agent read the same
+// address lately.
+func (d *daemon) readReply(req Request, sc readScope, msgs []StoredMsg) Response {
+	resp := Response{OK: true, Messages: d.toViews(msgs, req.MaxChars, sc), Address: sc.address}
+	if len(resp.Messages) > 0 {
+		resp.Next = resp.Messages[0].Next
+	} else {
+		resp.Next = "no mail yet: make the site send it (sign-up, login, reset), then read again with --wait 90"
+		if sc.address != "" && req.Handle == "" {
+			resp.Next += "; mail older than --since (15m by default) is not shown"
+		}
+	}
+	if sc.address != "" {
+		resp.Warning = d.noteReader(sc.address, req.Agent)
+	}
+	return resp
+}
+
+// noteReader records a read of address by agent and returns a warning when a
+// different agent read the same address within sharedReadWindow.
+func (d *daemon) noteReader(address, agent string) string {
+	key := strings.ToLower(address)
+	me := agentLabel(agent)
+	now := time.Now()
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	if d.readers == nil {
+		d.readers = map[string][]readMark{}
+	}
+	var keep []readMark
+	var others []string
+	seen := map[string]bool{}
+	for _, m := range d.readers[key] {
+		if now.Sub(m.at) > sharedReadWindow || m.agent == me {
+			continue
+		}
+		keep = append(keep, m)
+		if !seen[m.agent] {
+			seen[m.agent] = true
+			others = append(others, fmt.Sprintf("%s %s ago", m.agent, now.Sub(m.at).Round(time.Second)))
+		}
+	}
+	d.readers[key] = append(keep, readMark{agent: me, at: now})
+	if len(d.readers) > 5000 { // bounded: forget everything older than the window
+		for k, ms := range d.readers {
+			if len(ms) == 0 || now.Sub(ms[len(ms)-1].at) > sharedReadWindow {
+				delete(d.readers, k)
+			}
+		}
+	}
+	if len(others) == 0 {
+		return ""
+	}
+	return "another agent read this address's mail lately (" + strings.Join(others, ", ") + "): if you both made the site send a code, " +
+		"the newest mail may answer them, not you. Check its date against when you asked"
 }
 
 // recordRead attributes a query/fetch to its agent: a hit or miss, and the count
@@ -448,6 +617,8 @@ func (d *daemon) recordRead(op, agent string, n int) {
 
 // allocNeedsTargetAndNote is the refusal of an alloc without a site or a note: an account
 // without them cannot be found again with cred list, so its password is as good as lost.
+const allocFix = "mailotp alloc --mailbox 01 --target https://<host> --note '<role> of org <id>, <test>'"
+
 const allocNeedsTargetAndNote = "alloc needs a target (the site, https://<host>) and a note (what the account is for: " +
 	"'<role> of org <id>, <test>'), so the account and its password can be found again. " +
 	"CLI: mailotp alloc --mailbox 01 --target https://<host> --note '<role> of org <id>, <test>'"
@@ -461,9 +632,10 @@ func (d *daemon) opAlloc(req Request) Response {
 	if addr == "" {
 		return Response{Error: "mailbox " + slot + " is not configured"}
 	}
+	req.Target = normalizeTarget(req.Target)
 	if strings.TrimSpace(req.Target) == "" || strings.TrimSpace(req.Note) == "" {
 		log.Printf("alloc REFUSED agent=%s mailbox=%s: target=%q note=%q", agentLabel(req.Agent), slot, strings.TrimSpace(req.Target), strings.TrimSpace(req.Note))
-		return Response{Error: allocNeedsTargetAndNote}
+		return Response{Error: allocNeedsTargetAndNote, Fix: allocFix}
 	}
 	handle := randToken(8)
 	ttl := allocTTL(req.TTLSec)
@@ -478,13 +650,29 @@ func (d *daemon) opAlloc(req Request) Response {
 		}
 		a.Address = addr
 	} else {
-		a.Tag = randToken(4)
-		a.Address = plusTag(addr, a.Tag)
+		// Many agents allocate at once: a tag that was ever used (ledger, an
+		// allocation, mail) is never handed out again, or two agents would
+		// share one address and read each other's codes.
+		for i := 0; ; i++ {
+			a.Tag = randToken(4)
+			a.Address = plusTag(addr, a.Tag)
+			basis, err := d.addressBasis(a.Address)
+			if err != nil {
+				return Response{Error: "check address: " + err.Error()}
+			}
+			if basis == "" {
+				break
+			}
+			if i == 8 {
+				return Response{Error: "could not find an unused +tag, try again"}
+			}
+		}
 	}
 	if err := d.store.CreateAllocation(a); err != nil {
 		return Response{Error: "create allocation: " + err.Error()}
 	}
 	resp := Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag}
+	resp.Next = "sign up on " + strings.TrimSpace(req.Target) + " with this address and password, then read its mail: mailotp fetch --address " + a.Address + " --wait 90"
 	resp.Password, resp.Warning = d.mintCredential(a, req)
 	issued := "issued"
 	if resp.Password == "" {
@@ -571,7 +759,8 @@ func (d *daemon) opReopen(req Request) Response {
 			if !req.Force {
 				log.Printf("reopen REFUSED agent=%s address=%s: never issued, no ledger row, no allocation, no mail", agentLabel(req.Agent), addr)
 				return Response{Error: "mailotp has no record of " + addr + " (no ledger row, no allocation, no mail): it was never issued. " +
-					"For a new account use alloc. To recover an account made before the ledger, reopen --force (logged)"}
+					"For a new account use alloc. To recover an account made before the ledger, reopen --force (logged)",
+					Fix: allocFix}
 			}
 			basis = "FORCED"
 		}
@@ -599,7 +788,11 @@ func (d *daemon) opReopen(req Request) Response {
 		return Response{Error: "create allocation: " + err.Error()}
 	}
 	log.Printf("reopen agent=%s handle=%s address=%s basis=%s", agentLabel(req.Agent), handle, a.Address, basis)
-	return Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag, Warning: warning}
+	next := "make the site send the mail (login code, reset), then: mailotp fetch --handle " + handle + " --wait 90"
+	if basis == "ledger" {
+		next += "; the password: mailotp cred get --address " + a.Address + " --limit 1"
+	}
+	return Response{OK: true, Handle: handle, Address: a.Address, Tag: a.Tag, Warning: warning, Next: next}
 }
 
 // addressBasis says why mailotp knows addr: "ledger" (a credential row),
@@ -636,9 +829,9 @@ func (d *daemon) opCredSave(req Request) Response {
 	if d.creds == nil {
 		return Response{Error: "credential ledger unavailable: " + d.credsErr}
 	}
-	target := strings.TrimSpace(req.Target)
+	target := normalizeTarget(req.Target)
 	if target == "" {
-		return Response{Error: "cred_save requires a target (the site the account is on)"}
+		return Response{Error: "cred_save requires a target (the site the account is on)", Fix: "add --target https://<host>"}
 	}
 	note := strings.TrimSpace(req.Note)
 	if req.Password == "" && note == "" {
@@ -671,39 +864,43 @@ func (d *daemon) opCredSave(req Request) Response {
 		Note:      note,
 		CreatedAt: time.Now(),
 	}
+	if mb, _, ok := splitMailboxAddress(addr, d.mboxes); ok {
+		cr.Mailbox = mb.Slot
+	}
 	if req.Password == "" {
 		// A note alone annotates the account: its newest password is recorded
 		// again with the note, so the caller never has to send the password.
-		prev, err := d.creds.Find(CredFilter{Address: addr, Username: user, Target: target, Limit: 1})
+		// Reading the newest row and appending the note is one transaction:
+		// another agent saving a new password at the same moment can never be
+		// shadowed by a note that copied the old one.
+		cr.Source = credNoted
+		noted, found, err := d.creds.AddNote(CredFilter{Address: addr, Username: user, Target: target}, cr)
 		if err != nil {
-			return Response{Error: err.Error()}
+			return Response{Error: "save note: " + err.Error()}
 		}
-		if len(prev) == 0 {
+		if !found {
 			who := addr
 			if who == "" {
 				who = user
 			}
-			return Response{Error: fmt.Sprintf("nothing is recorded for %s on %s to annotate: give the password with --password-stdin", who, target)}
+			return Response{
+				Error: fmt.Sprintf("nothing is recorded for %s on %s to annotate", who, target),
+				Fix:   "give the password too: printf '%s' \"$PW\" | mailotp cred save --address " + who + " --target " + target + " --password-stdin --note '<note>'",
+			}
 		}
-		cr.Password = prev[0].Password
-		cr.Source = credNoted
-		cr.Target = prev[0].Target
-		if cr.Username == "" {
-			cr.Username = prev[0].Username
+		cr = noted
+	} else {
+		id, err := d.creds.Add(cr)
+		if err != nil {
+			return Response{Error: "save credential: " + err.Error()}
 		}
+		cr.ID = id
 	}
-	if mb, _, ok := splitMailboxAddress(addr, d.mboxes); ok {
-		cr.Mailbox = mb.Slot
-	}
-	id, err := d.creds.Add(cr)
-	if err != nil {
-		return Response{Error: "save credential: " + err.Error()}
-	}
-	cr.ID = id
-	log.Printf("cred %s id=%d agent=%s address=%s username=%q target=%q", cr.Source, id, agentLabel(req.Agent), addr, cr.Username, cr.Target)
+	log.Printf("cred %s id=%d agent=%s address=%s username=%q target=%q", cr.Source, cr.ID, agentLabel(req.Agent), addr, cr.Username, cr.Target)
 	v := credView(cr)
 	v.Password = ""
-	return Response{OK: true, Credentials: []CredView{v}}
+	return Response{OK: true, Credentials: []CredView{v},
+		Next: "recorded: it is now the current password of this account. Read it back: mailotp cred get --address " + addr + " --limit 1"}
 }
 
 // opCredGet reads ledger rows back, newest first. Every read is logged (who,
@@ -721,14 +918,43 @@ func (d *daemon) opCredGet(req Request) Response {
 	}
 	rows, err := d.creds.Find(f)
 	if err != nil {
-		return Response{Error: err.Error()}
+		return errResp(lookupErr(err))
 	}
 	log.Printf("cred read agent=%s address=%q target=%q username=%q rows=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, len(rows))
 	views := make([]CredView, 0, len(rows))
 	for _, r := range rows {
 		views = append(views, credView(r))
 	}
-	return Response{OK: true, Credentials: views}
+	resp := Response{OK: true, Credentials: views}
+	if len(views) == 0 {
+		resp.Next = d.noMatchNext(f)
+	} else {
+		resp.Next = "the first row of an account is its current password; older rows are its history"
+	}
+	return resp
+}
+
+// lookupErr gives a ledger lookup refusal its fix.
+func lookupErr(err error) error {
+	if err == errNoFilter {
+		return &fixError{msg: err.Error(), fix: "mailotp cred list (your own accounts), or mailotp cred list --target <site name>"}
+	}
+	return err
+}
+
+// noMatchNext says what to try when a ledger lookup found nothing.
+func (d *daemon) noMatchNext(f CredFilter) string {
+	if f.Address != "" {
+		if _, tag, ok := splitMailboxAddress(f.Address, d.mboxes); ok && tag == "" {
+			return f.Address + " is a mailbox's own address; accounts use a +tag address. Find yours: mailotp cred list --target <site name>"
+		}
+		return "nothing is recorded for " + f.Address + ": an account made before 2026-12-08 23:09 UTC, or never made. " +
+			"Find the accounts on the site: mailotp cred list --target <site name>; recover one with the site's password reset"
+	}
+	if f.Mine {
+		return "you have made no account yet (by your agent label). The accounts on a site: mailotp cred list --target <site name>"
+	}
+	return "no account matched. Try the site's name alone (--target mux finds https://dashboard.mux.com), or mailotp cred list for your own accounts"
 }
 
 // opCredList lists the accounts matching a filter, one per address (or
@@ -745,9 +971,16 @@ func (d *daemon) opCredList(req Request) Response {
 		Username: strings.TrimSpace(req.Username),
 		Limit:    req.Limit,
 	}
+	if f.Address == "" && f.Target == "" && f.Username == "" && req.Mine {
+		if strings.TrimSpace(req.Agent) == "" {
+			return Response{Error: "cred list with no filter lists your own accounts, and your agent label is unknown",
+				Fix: "mailotp cred list --agent <your label>, or mailotp cred list --target <site name>"}
+		}
+		f.Mine, f.Agent = true, strings.TrimSpace(req.Agent)
+	}
 	accts, err := d.creds.Accounts(f)
 	if err != nil {
-		return Response{Error: err.Error()}
+		return errResp(lookupErr(err))
 	}
 	views := make([]AccountView, 0, len(accts))
 	for _, a := range accts {
@@ -771,8 +1004,14 @@ func (d *daemon) opCredList(req Request) Response {
 		}
 		views = append(views, v)
 	}
-	log.Printf("cred list agent=%s address=%q target=%q username=%q accounts=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, len(views))
-	return Response{OK: true, Accounts: views}
+	log.Printf("cred list agent=%s address=%q target=%q username=%q mine=%t accounts=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, f.Mine, len(views))
+	resp := Response{OK: true, Accounts: views}
+	if len(views) == 0 {
+		resp.Next = d.noMatchNext(f)
+	} else {
+		resp.Next = "take the password of the one you need: mailotp cred get --address <address> --limit 1"
+	}
+	return resp
 }
 
 func (d *daemon) opMailboxes() Response {
@@ -794,17 +1033,44 @@ func (d *daemon) opMailboxes() Response {
 	return Response{OK: true, Mailboxes: views}
 }
 
-func (d *daemon) toViews(msgs []StoredMsg, maxChars int) []MsgView {
+// toViews turns stored messages into replies: each with its kind, code and
+// action link pulled out of the whole stored body (before the body is cut to
+// maxChars), whether the sender is the account's site, and the next step.
+func (d *daemon) toViews(msgs []StoredMsg, maxChars int, sc readScope) []MsgView {
 	if maxChars <= 0 {
 		maxChars = d.maxChars
 	}
 	out := make([]MsgView, 0, len(msgs))
 	for _, m := range msgs {
 		body, trunc := capStr(m.Body, maxChars)
-		out = append(out, MsgView{
+		v := MsgView{
 			Mailbox: m.Mailbox, Folder: m.Folder, From: m.From, To: m.To,
-			Subject: m.Subject, Date: m.Date.Format(time.RFC3339), Body: body, Truncated: trunc,
-		})
+			Subject: m.Subject, Date: m.Date.UTC().Format(time.RFC3339), Body: body, Truncated: trunc,
+		}
+		v.Kind = msgKind(m.Subject)
+		code := findCode(m.Subject, m.Body)
+		v.Links = findLinks(m.Body)
+		link := ""
+		if len(v.Links) > 0 {
+			link = v.Links[0]
+			v.Link = &link
+		}
+		if code != "" {
+			v.Code = &code
+			if v.Kind == "other" || v.Kind == "verify" || v.Kind == "login" {
+				v.Kind = "code"
+			}
+		}
+		if sc.target != "" {
+			ft := fromTarget(m.From, sc.target)
+			v.FromSite = &ft
+		}
+		addr := sc.address
+		if addr == "" {
+			addr = m.To
+		}
+		v.Next = msgNext(v.Kind, code, link, addr, sc.target)
+		out = append(out, v)
 	}
 	return out
 }

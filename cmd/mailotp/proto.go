@@ -19,7 +19,9 @@ import (
 // Request is a single client call. Op selects the operation; the rest are the
 // optional arguments each op reads.
 type Request struct {
-	Op       string `json:"op"` // query | fetch | alloc | release | reopen | cred_save | cred_get | cred_list | mailboxes | ping
+	Op string `json:"op"` // query | fetch | alloc | release | reopen | cred_save | cred_get | cred_list | mailboxes | ping
+	// Address is, for fetch and query, the issued address whose mail to read
+	// (only mail to that +tag, received within SinceSec, 15 minutes by default).
 	Mailbox  string `json:"mailbox,omitempty"`
 	From     string `json:"from,omitempty"`
 	To       string `json:"to,omitempty"`
@@ -33,7 +35,7 @@ type Request struct {
 	TTLSec   int    `json:"ttl_sec,omitempty"`
 	NoPlus   bool   `json:"no_plus,omitempty"`
 	MaxChars int    `json:"max_chars,omitempty"`
-	Address  string `json:"address,omitempty"`  // reopen, cred_save, cred_get
+	Address  string `json:"address,omitempty"`  // fetch, query, reopen, cred_save, cred_get, cred_list
 	Target   string `json:"target,omitempty"`   // alloc, cred_save, cred_get: the site the account is on
 	Username string `json:"username,omitempty"` // alloc, cred_save, cred_get
 	Password string `json:"password,omitempty"` // cred_save
@@ -42,6 +44,13 @@ type Request struct {
 	// row, no allocation, no mail): an account made before the ledger existed.
 	// Every forced reopen is logged.
 	Force bool `json:"force,omitempty"`
+	// Mine makes cred_list list the caller's own accounts (those its Agent made)
+	// when no address, target or username is given.
+	Mine bool `json:"mine,omitempty"`
+	// Operator allows a read with no handle and no address (a whole mailbox,
+	// other tasks' mail included). Agents read their own address instead; every
+	// operator read is logged.
+	Operator bool `json:"operator,omitempty"`
 }
 
 // AccountView is one account in a cred_list reply: the newest ledger row of an
@@ -65,6 +74,7 @@ type AccountView struct {
 	Mail         int    `json:"mail"`
 	LastMailAt   string `json:"last_mail_at,omitempty"`
 	LastMailFrom string `json:"last_mail_from,omitempty"` // sender domain only
+	Next         string `json:"next,omitempty"`           // filled in by the client: how to take the password
 }
 
 // CredView is one credential ledger row as handed to the client.
@@ -79,18 +89,26 @@ type CredView struct {
 	Agent     string `json:"agent,omitempty"`
 	Note      string `json:"note,omitempty"`
 	CreatedAt string `json:"created_at"`
+	Next      string `json:"next,omitempty"` // filled in by the client
 }
 
-// MsgView is a message as handed to the client (body capped at MaxChars).
+// MsgView is a message as handed to the client (body capped at MaxChars), with
+// what it asks for already pulled out: kind, code, link (see actions.go).
 type MsgView struct {
-	Mailbox   string `json:"mailbox"`
-	Folder    string `json:"folder"`
-	From      string `json:"from"`
-	To        string `json:"to"`
-	Subject   string `json:"subject"`
-	Date      string `json:"date"`
-	Body      string `json:"body"`
-	Truncated bool   `json:"truncated,omitempty"`
+	Mailbox   string   `json:"mailbox"`
+	Folder    string   `json:"folder"`
+	From      string   `json:"from"`
+	To        string   `json:"to"`
+	Subject   string   `json:"subject"`
+	Date      string   `json:"date"`
+	Kind      string   `json:"kind"`                  // invite, reset, code, verify, login, alert, other
+	Code      *string  `json:"code"`                  // the one-time code, null when the mail has none
+	Link      *string  `json:"link"`                  // the action link, null when the mail has none
+	Links     []string `json:"links"`                 // every action link, best first (at most five)
+	FromSite  *bool    `json:"from_target,omitempty"` // the sender is the account's site; absent when the site is unknown
+	Next      string   `json:"next"`                  // what to do with this mail
+	Body      string   `json:"body"`
+	Truncated bool     `json:"truncated,omitempty"`
 }
 
 // MailboxView is one mailbox's state in a `mailboxes` reply.
@@ -118,6 +136,11 @@ type Response struct {
 	Credentials []CredView `json:"credentials,omitempty"`
 	// Accounts is the cred_list reply. It never carries a password.
 	Accounts []AccountView `json:"accounts,omitempty"`
+	// Fix is, with Error, the command that fixes it (CLI words).
+	Fix string `json:"fix,omitempty"`
+	// Next is, on success, what to do now (CLI words): for a read, the next step
+	// of its newest message, or how to get one when nothing matched.
+	Next string `json:"next,omitempty"`
 }
 
 // defaultSocketPath is where the client looks for the daemon and where the

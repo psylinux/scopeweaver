@@ -63,10 +63,17 @@ type Credential struct {
 // caller cannot dump the whole ledger in one read.
 type CredFilter struct {
 	Address  string
-	Target   string
+	Target   string // the site, matched by host: scheme and path are dropped
 	Username string
 	Limit    int
+	// Mine, with Agent, keeps the accounts Agent made or recorded a row for
+	// (every row of those accounts, so the newest and the note stay right).
+	Mine  bool
+	Agent string
 }
+
+// errNoFilter is a lookup with nothing to look up by.
+var errNoFilter = errors.New("give an address, a target or a username")
 
 const credSchema = `
 CREATE TABLE IF NOT EXISTS credentials (
@@ -110,7 +117,10 @@ func OpenCredStore(path string) (*CredStore, error) {
 	if err := os.Chmod(path, 0o600); err != nil {
 		return nil, fmt.Errorf("credential ledger mode: %w", err)
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	// _txlock=immediate: a transaction takes the write lock at BEGIN, so two
+	// agents writing at once wait for each other (busy_timeout) instead of one
+	// failing when its read turns into a write.
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -164,14 +174,76 @@ func (f CredFilter) whereFor() (string, []any, error) {
 		where = append(where, "username = ? COLLATE NOCASE")
 		args = append(args, f.Username)
 	}
-	if f.Target != "" {
-		where = append(where, "instr(lower(target), lower(?)) > 0")
-		args = append(args, f.Target)
+	if t := targetHost(f.Target); t != "" {
+		// By host: https://api.example.com/login and api.example.com both find
+		// an account recorded on https://api.example.com; example alone finds
+		// every site with that in its name.
+		where = append(where, "instr(lower(target), ?) > 0")
+		args = append(args, t)
+	}
+	if f.Mine && f.Agent != "" {
+		where = append(where, accountKeyExpr+" IN (SELECT "+accountKeyExpr+" FROM credentials WHERE agent = ? COLLATE NOCASE)")
+		args = append(args, f.Agent)
 	}
 	if len(where) == 0 {
-		return "", nil, errors.New("give an address, a target or a username")
+		return "", nil, errNoFilter
 	}
 	return strings.Join(where, " AND "), args, nil
+}
+
+// accountKeyExpr is one account in SQL: its address (or, with none, its
+// username) and its site, case ignored, as Accounts groups them.
+const accountKeyExpr = "(lower(CASE WHEN address <> '' THEN address ELSE username END) || char(0) || lower(target))"
+
+// AddNote appends a note to the newest row matching f: the same password, target
+// and username, source noted. Reading that row and appending is one
+// transaction (the store's transactions take the write lock at BEGIN), so a
+// password another agent saves at the same moment is never shadowed by a note
+// that copied the old one. found is false when nothing matched.
+func (c *CredStore) AddNote(f CredFilter, cr Credential) (Credential, bool, error) {
+	where, args, err := f.whereFor()
+	if err != nil {
+		return Credential{}, false, err
+	}
+	tx, err := c.db.Begin()
+	if err != nil {
+		return Credential{}, false, err
+	}
+	defer tx.Rollback()
+	var prev Credential
+	err = tx.QueryRow(`SELECT target, username, password FROM credentials WHERE `+where+
+		` ORDER BY created_at DESC, id DESC LIMIT 1`, args...).Scan(&prev.Target, &prev.Username, &prev.Password)
+	if err == sql.ErrNoRows {
+		return Credential{}, false, nil
+	}
+	if err != nil {
+		return Credential{}, false, err
+	}
+	cr.Password = prev.Password
+	cr.Target = prev.Target
+	if cr.Username == "" {
+		cr.Username = prev.Username
+	}
+	cr.Source = credNoted
+	if cr.CreatedAt.IsZero() {
+		cr.CreatedAt = time.Now()
+	}
+	res, err := tx.Exec(
+		`INSERT INTO credentials (address, mailbox, target, username, password, source, handle, agent, note, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		cr.Address, cr.Mailbox, cr.Target, cr.Username, cr.Password, cr.Source, cr.Handle, cr.Agent, cr.Note,
+		cr.CreatedAt.Unix(),
+	)
+	if err != nil {
+		return Credential{}, false, err
+	}
+	if cr.ID, err = res.LastInsertId(); err != nil {
+		return Credential{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Credential{}, false, err
+	}
+	return cr, true, nil
 }
 
 // Find returns the rows matching f, newest first.

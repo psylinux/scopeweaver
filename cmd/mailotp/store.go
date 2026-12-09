@@ -121,7 +121,10 @@ CREATE TABLE IF NOT EXISTS sync_state (
 // schema. WAL plus a busy timeout let the poller write while agent queries read
 // concurrently without "database is locked".
 func OpenStore(path string) (*Store, error) {
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(on)"
+	// _txlock=immediate: a transaction (a lease, a release) takes the write
+	// lock at BEGIN, so two agents leasing at once wait for each other
+	// (busy_timeout) instead of one failing when its read turns into a write.
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(on)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

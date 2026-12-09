@@ -16,33 +16,28 @@ one of two places:
 ## Canonical goal text (new tasks)
 
 ```
-Test accounts and email codes: use only mailotp (details in the email-otp skill).
-1. Before creating an account, see the accounts already on the site and what each is
-for (no passwords shown): `mailotp cred list --target <host>`.
-2. Create an account with `mailotp alloc --mailbox 01 --target https://<host> --note
-'<role> of org <id>, <test>'` (use `--mailbox 02` for a second, independent account for
-A/B and IDOR tests). Sign up with exactly the printed address and password. Never type
-an email address mailotp did not issue (this environment cannot read its mail), never
-make up a +tag and never make up a password.
-3. Read the verification email with `mailotp fetch --handle <handle> --wait 90`. Read
-the whole email, including the "--- HTML part ---" section and the subject. Use a code
-or link only if you read it by your own handle (or it is addressed to your own +tag)
-AND the sender is the service you just used; anything else is ambient mailbox noise,
-log it and ignore it. Then `mailotp release --handle <handle>`.
-4. If the password that works is not the printed one (the site rejected it or set its
-own, or you changed or reset it), record it at once, before any other step:
-`mailotp cred save --address <address> --target https://<host> --password '<password>'
---note '<why>'`. When an account's role changes (invited, promoted, removed), record
-the new role: `mailotp cred save --address <address> --target https://<host> --note
-'<new role>'` (no password).
-5. To log in again later: pick the account with `mailotp cred list --target <host>`,
-then `mailotp cred get --address <address> --limit 1` gives its current password. If
-that login or a password reset sends an email, run `mailotp reopen --address <address>`
-BEFORE triggering it, then read it with `mailotp fetch --handle <new handle> --wait
-90`, then release that handle. reopen refuses an address mailotp did not issue.
+Test accounts and email codes: use only mailotp (`mailotp help`, and the email-otp skill).
+Many agents use it at the same time: work only with the addresses alloc gave you.
+1. See the accounts already on the site (no passwords): `mailotp cred list --target <site>`.
+2. Create an account: `mailotp alloc --mailbox 01 --target https://<host> --note '<role>
+of org <id>, <test>'` (`--mailbox 02` for a second, independent account, and for anyone
+you invite: alloc the invitee first, then invite that address). Sign up with exactly the
+printed address and password. Never type an email address mailotp did not issue, never
+make up a +tag or a password.
+3. Read its mail: `mailotp fetch --address <address> --wait 90`. Each mail comes with
+Kind, Code and Link already pulled out and a Next line: do what Next says, and use a
+code or link only when "Sender is the account's site: yes". Just the code:
+`CODE=$(mailotp fetch --address <a> --wait 90 --code-only)`.
+4. If the password that works is not the printed one (the site rejected or set it, you
+changed or reset it), record it at once: `printf '%s' '<password>' | mailotp cred save
+--address <a> --target https://<host> --password-stdin --note '<why>'`. A role change:
+`mailotp cred save --address <a> --target https://<host> --note '<new role>'`.
+5. Log in again later: `PW=$(mailotp cred get --address <a> --password-only)`, use
+"$PW", then `unset PW`. A login code or reset mail: trigger it, then `mailotp fetch
+--address <a> --wait 90`.
 6. Never write a password into a finding, evidence, report or note: name every account
-the finding used by its address and site, with its role in the test (attacker,
-victim, owner, member). Mailbox 01 is psylinux.hackerone.test01@gmail.com and 02 is
+the finding used by address and site, with its role (attacker, victim, owner, member).
+Mailbox 01 is psylinux.hackerone.test01@gmail.com and 02 is
 psylinux.hackerone.test02@gmail.com. Only create and access accounts you own.
 ```
 
@@ -53,17 +48,29 @@ Add both to each task, as `{"kind": "...", "text": "..."}`:
 `allow`:
 
 ```
-Test accounts (mailotp): create every account with `mailotp alloc --mailbox 01 --target https://<host> --note '<role> of org <id>, <test>'` (`--mailbox 02` for a second, independent account) and sign up with exactly the printed address and password. If the password that works is not the printed one (the site rejected it or set its own, or you changed or reset it), record it at once with `mailotp cred save --address <address> --target https://<host> --password '<password>' --note '<why>'`; when an account's role changes, `mailotp cred save --address <address> --target https://<host> --note '<new role>'` (no password). To log into an account created earlier, pick it with `mailotp cred list --target <host>` (notes, no passwords), then `mailotp cred get --address <address> --limit 1`; if that login or a reset sends an email, run `mailotp reopen --address <address>` before triggering it and read it with `mailotp fetch --handle <new handle> --wait 90`. In every finding, name each account it used by address and site, with its role (attacker, victim). Details: the email-otp skill.
+Test accounts (mailotp, used by many agents at once: work only with your own addresses): create every account with `mailotp alloc --mailbox 01 --target https://<host> --note '<role> of org <id>, <test>'` (`--mailbox 02` for a second account and for anyone you invite: alloc the invitee first) and sign up with exactly the printed address and password. Read its mail with `mailotp fetch --address <address> --wait 90`: Kind, Code and Link come already pulled out, do what its Next line says, and use a code or link only when the sender is the account's site. If the password that works is not the printed one, record it at once: `printf '%s' '<password>' | mailotp cred save --address <a> --target https://<host> --password-stdin --note '<why>'`; a role change: `mailotp cred save --address <a> --target https://<host> --note '<new role>'`. Log in again later with `PW=$(mailotp cred get --address <a> --password-only)` (pick the account with `mailotp cred list --target <site>`). Every reply ends with next or fix: follow it. In every finding, name each account by address and site, with its role. Details: `mailotp help` and the email-otp skill.
 ```
 
 `deny`:
 
 ```
-Writing an account's password into a finding, evidence, report, note or message (name the account by its address and site instead); signing up with, inviting or reopening an email address mailotp did not issue (never make up a +tag); making up a password when `mailotp alloc` printed one; `mailotp reopen --force` for anything but an account made before 2026-12-08.
+Writing an account's password into a finding, evidence, report, note or message (name the account by its address and site instead); signing up with, inviting or reading the mail of an email address mailotp did not issue (never make up a +tag); making up a password when `mailotp alloc` printed one; reading a whole mailbox (`query` or `fetch` without `--address`), which hands you other agents' mail; changing the password of an account another task made; `mailotp reopen --force` for anything but an account made before 2026-12-08.
 ```
 
 ## History
 
+- **2026-12-09, direct replies for many agents at once (authfix.15)**: an audit of
+  every mailotp call by ARTEX, RedAmon and omp found a third of the reads piped into a
+  parser to dig a code out of the body, 52 mailbox-wide reads (other tasks' mail
+  included), lookups that missed an account by a path or the bare address, empty JSON
+  answers, invented tags for invitees and resets never recorded. Now `fetch --address`
+  reads one issued address (looking back 15 minutes), each mail comes with kind, code,
+  link, sender check and next step, every reply says next or fix, `--json` always
+  prints one value, `cred get --password-only` feeds a variable, `--target` matches by
+  host, `cred list` alone lists your own accounts, and a mailbox-wide read is refused
+  to agents (operator only, logged). The goal and both constraints were rewritten
+  around these. Change record: `programs/_ops/artex/2026-12-09-mailotp-direct-replies/`
+  in the bug bounty tree.
 - **2026-12-09, a target and a note on every account**: a running task kept creating
   accounts with no note after the role notes were introduced, so `alloc` now refuses to
   run without `--target` and `--note` (the goal and constraints already ask for both),
