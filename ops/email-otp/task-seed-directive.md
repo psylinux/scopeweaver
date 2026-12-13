@@ -60,15 +60,15 @@ Writing an account's password into a finding, evidence, report, note or message 
 ## History
 
 - **2026-12-09, mail by kind in `cred list` (authfix.16, instructions authfix.17)**:
-  `cred list` (and the relay's `mailotp_cred_list`) now carries each account's kept
+  `cred list` now carries each account's kept
   mail counted by kind (`mail_kinds`, the kinds `fetch` reports) and the newest 20
   (`mail_log`: time, sender domain, kind; never a subject), so the host re-test tool no
-  longer reads the mail store. The skill, the relay and RedAmon's catalog say that a
+  longer reads the mail store. The skill says that a
   `reset` on an account about to be used means its password may have changed. The
   constraints are unchanged. Change records: `programs/_ops/artex/2026-12-09-mailotp-mail-kinds/`
   and `programs/_ops/artex/2026-12-09-mailotp-kinds-instructions/` in the bug bounty tree.
 - **2026-12-09, direct replies for many agents at once (authfix.15)**: an audit of
-  every mailotp call by ARTEX, RedAmon and omp found a third of the reads piped into a
+  every mailotp call by every agent found a third of the reads piped into a
   parser to dig a code out of the body, 52 mailbox-wide reads (other tasks' mail
   included), lookups that missed an account by a path or the bare address, empty JSON
   answers, invented tags for invitees and resets never recorded. Now `fetch --address`

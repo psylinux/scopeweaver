@@ -35,10 +35,10 @@ The defaults are exactly the paths that were in use before the move, so nothing 
 
 ## Run it
 
-It runs as a `systemd` timer on recon-server, so it comes back by itself after a reboot. The units are
-templates in `systemd/`; nothing in this repository installs them.
+It is not scheduled on bugbounty-server (2026-12-07). As a `systemd` timer it comes back by itself after a
+reboot. The units are templates in `systemd/`; nothing in this repository installs them.
 
-Install, once:
+Install, once (with the operator's OK):
 
 ```bash
 D=/home/cowboy/bugbounty/src/scopeweaver/ops/triage-level2

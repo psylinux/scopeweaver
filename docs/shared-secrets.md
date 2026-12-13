@@ -2,8 +2,8 @@
 
 ScopeWeaver can read its API tokens and webhook URLs from the shared bug bounty
 secrets file instead of carrying its own copies in `.env` or the database. The
-file and its name registry are the single source shared by ai-recon, MonRust,
-mcp-recon and ScopeWeaver; the format and naming rules are defined in
+file and its name registry are the single source for the bug bounty services
+on bugbounty-server; the format and naming rules are defined in
 `programs/_ops/SECRETS-STANDARD.md` in the bug bounty tree.
 
 This is a deployment integration. It changes nothing for an upstream user who

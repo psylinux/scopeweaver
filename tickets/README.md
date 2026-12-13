@@ -3,9 +3,13 @@
 One ticket is one unit of remaining implementation work. One agent, one ticket, one branch.
 This folder is the work queue; tickets are tracked in git.
 
-The format is `TEMPLATE.md`, copied from `src/ai-recon/tickets/TEMPLATE.md` with one change: the gate
+The format is `TEMPLATE.md`, copied from an earlier project's template with one change: the gate
 line names this repo's gate (`go build ./...` and `go test ./...`) instead of `deploy/test.sh`, which
 does not exist here.
+
+Tickets are records of the work as it was done. Names of hosts and tools in them (recon-server, the
+monitoring stack, ai-recon) describe the setup of that date; all of those were retired on 2026-12-07,
+and the current setup is in `~/bugbounty/AGENTS.md`.
 
 ## Statuses
 
