@@ -22,7 +22,7 @@ ARG PLAYWRIGHT_VERSION=1.65.0
 # the image tag in docker-compose.local.yml. It used to be a literal inside the go
 # build line and drifted: the image was tagged authfix.9 while /api/health still
 # answered authfix.3.
-ARG ARTEX_VERSION=0.1.0-authfix.21
+ARG ARTEX_VERSION=0.1.0-authfix.22
 
 FROM ${NODE_IMAGE} AS frontend
 WORKDIR /src/web
@@ -99,10 +99,15 @@ RUN set -eux; \
 # ffmpeg, tesseract-ocr, hashcat with a CPU OpenCL runtime (pocl), torch
 # (CPU-only), transformers, ddddocr, androguard, and sqlmap. Python versions are
 # frozen in docker/agent-tools*.txt; torch alone comes from the PyTorch CPU
-# index (--no-deps), everything else from PyPI.
+# index (--no-deps), everything else from PyPI. authfix.22 (same day, operator
+# request): the base utilities agents kept hitting "command not found" on
+# (xxd, file, ps/pgrep/pkill/free, bc, ip, column, uuidgen, sqlite3, traceroute,
+# nghttp, less, zip, tree, gcc, make) and the Python modules they lacked.
 COPY docker/agent-tools.txt docker/agent-tools-torch.txt /tmp/
 RUN apt-get update && apt-get install -y --no-install-recommends \
       tor torsocks libatomic1 ffmpeg tesseract-ocr hashcat pocl-opencl-icd ocl-icd-libopencl1 \
+      procps xxd file bc iproute2 bsdextrautils uuid-runtime sqlite3 traceroute nghttp2-client \
+      less zip tree gcc make libc6-dev \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir --root-user-action=ignore --no-deps \
          --index-url https://download.pytorch.org/whl/cpu -r /tmp/agent-tools-torch.txt \
@@ -110,12 +115,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm /tmp/agent-tools.txt /tmp/agent-tools-torch.txt \
     && pip check \
     && test "$(pip show playwright | sed -n 's/^Version: //p')" = "${PLAYWRIGHT_VERSION}" \
-    && python3 -c "import requests, socks, playwright, paramiko, dns.resolver, cryptography, h2, websocket, jwt, PIL, psycopg2, signxml, websockets, Crypto, mmh3, brotli, socketio, bs4, torch, transformers, ddddocr, androguard; assert not torch.cuda.is_available()" \
+    && python3 -c "import requests, socks, playwright, paramiko, dns.resolver, cryptography, h2, websocket, jwt, PIL, psycopg2, signxml, websockets, Crypto, mmh3, brotli, socketio, bs4, torch, transformers, ddddocr, androguard, httpx, aiohttp, grpc, jose, jwcrypto, pyotp, pytesseract, OpenSSL, pypdf, scipy, boto3, asyncssh, psycopg; assert not torch.cuda.is_available()" \
     && sqlmap --version \
     && tor --version | head -n1 \
     && ffmpeg -hide_banner -version | head -n1 \
     && tesseract --version 2>&1 | head -n1 \
-    && hashcat --version
+    && hashcat --version \
+    && for c in xxd file ps pgrep pkill free bc ip column uuidgen sqlite3 traceroute nghttp less zip tree gcc make; do \
+         command -v "$c" >/dev/null || { echo "missing $c" >&2; exit 1; }; done
 
 WORKDIR /app
 COPY --from=backend /scopeweaver /app/scopeweaver
