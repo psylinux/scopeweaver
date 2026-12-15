@@ -3,8 +3,9 @@ package mcp
 import (
 	"context"
 	"io"
-	"os"
 	"os/exec"
+
+	"github.com/Autumn-27/norma/agentenv"
 )
 
 // stdioCloser shuts down a spawned MCP server process and its pipes.
@@ -28,14 +29,15 @@ func (s *stdioCloser) Close() error {
 // and returns a connected Client (FR-10.1). Call Close to terminate it.
 //
 // env holds extra environment variables (e.g. API tokens an MCP server needs)
-// applied on top of the parent process environment; pass nil for none.
+// applied on top of the parent process environment as agentenv filters it
+// (no LLM credentials, the agent DSN); pass nil for none.
 func NewStdioClient(ctx context.Context, server, command string, env map[string]string, args ...string) (*Client, error) {
 	cmd := exec.Command(command, args...)
-	if len(env) > 0 {
-		cmd.Env = os.Environ()
-		for k, v := range env {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
+	// The server may be one an agent registered (create_mcp): it never inherits
+	// the engine's LLM credentials or database DSN, see agentenv.
+	cmd.Env = agentenv.Environ()
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

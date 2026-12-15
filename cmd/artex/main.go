@@ -21,6 +21,8 @@ import (
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/server"
+	"github.com/Autumn-27/artex/sharedsecrets"
+	"github.com/Autumn-27/norma/agentenv"
 )
 
 // version is the build version, injected at release time via
@@ -87,6 +89,20 @@ func run() int {
 		log.Printf(locale.Text(locale.ServerDefault(), "[config] Configuration file: %s"), cfgPath)
 	} else {
 		log.Printf(locale.Text(locale.ServerDefault(), "[config] Configuration file: %s (not found; using ARTEX_PG_DSN only)"), cfgPath)
+	}
+
+	// Processes an agent starts (shell, custom tools, stdio MCP servers) get a
+	// reduced database DSN when one is set: the environment first, else the
+	// shared secrets file. They never get the LLM credentials. See agentenv.
+	if os.Getenv(agentenv.DSNEnv) == "" {
+		if v := sharedsecrets.Get(agentenv.DSNEnv); v != "" {
+			_ = os.Setenv(agentenv.DSNEnv, v)
+		}
+	}
+	if os.Getenv(agentenv.DSNEnv) != "" {
+		log.Printf("[config] Agent processes: reduced database DSN (%s); LLM credentials withheld", agentenv.DSNEnv)
+	} else {
+		log.Printf("[config] Agent processes: engine database DSN (%s unset); LLM credentials withheld", agentenv.DSNEnv)
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

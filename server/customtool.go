@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/agentenv"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -411,7 +412,9 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	defer cancel()
 	c := exec.CommandContext(runCtx, interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // Session proxy environment.
+	// Custom tools may be agent-written (create_custom_tool): filtered like any
+	// agent process, see agentenv. Session proxy environment on top.
+	c.Env = append(agentenv.Environ(), sessionEnv...)
 	for k, v := range params {                  // Mirror scalar parameters into TOOL_<NAME>.
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)

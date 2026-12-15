@@ -133,17 +133,6 @@ type SpawnSpec struct {
 	Env []string
 }
 
-// withEnv returns the current process environment extended with extra
-// "KEY=VALUE" entries, or nil when extra is empty (child inherits unchanged).
-// os/exec dedups by key — case-insensitive on Windows, keeping the LAST
-// occurrence — so the appended entries override inherited ones on every OS.
-func withEnv(extra []string) []string {
-	if len(extra) == 0 {
-		return nil
-	}
-	return append(os.Environ(), extra...)
-}
-
 // Manager owns the background tasks of one Session.
 type Manager struct {
 	mu      sync.Mutex
