@@ -434,6 +434,8 @@ const credListAbout = `mailotp cred list: the accounts, without passwords.
   mailotp cred list                          the accounts you made (by your agent label)
   mailotp cred list --target <site name>     every account on a site: mux finds https://dashboard.mux.com
   mailotp cred list --address <a>            one account
+  mailotp cred list --tag <tag>              the account whose address carries +tag (without the plus)
+  mailotp cred list --maker <agent>          the accounts that agent made or wrote a row for
 
 Each comes with who made it, its role note and the mail kept for it by kind (the kinds fetch
 reports: invite, reset, code, verify, login, alert, other). Then take one password:
@@ -445,6 +447,8 @@ func cmdCredList(args []string) int {
 	address := fs.String("address", "", "one address")
 	target := fs.String("target", "", "the site, by host or part of it (https://api.mux.com/x, api.mux.com and mux all find https://api.mux.com)")
 	username := fs.String("username", "", "the username")
+	tag := fs.String("tag", "", "the +tag of an address, without the plus (+ab12cd34)")
+	maker := fs.String("maker", "", "an agent label: accounts that agent made or wrote a row for")
 	limit := fs.Int("limit", 50, "maximum accounts to list, newest first")
 	agent := fs.String("agent", "", "who you are, for the logs and for 'your' accounts (defaults to $MAILOTP_AGENT / $ARTEX_TASK_ID / the task dir)")
 	socket := fs.String("socket", defaultSocketPath(), "daemon socket path")
@@ -452,8 +456,9 @@ func cmdCredList(args []string) int {
 	if ok, code := parseFlags(fs, args, credListAbout, asJSON); !ok {
 		return code
 	}
-	req := Request{Op: "cred_list", Address: *address, Target: *target, Username: *username, Limit: *limit, Agent: resolveAgent(*agent)}
-	req.Mine = *address == "" && *target == "" && *username == ""
+	req := Request{Op: "cred_list", Address: *address, Target: *target, Username: *username,
+		Tag: *tag, Maker: *maker, Limit: *limit, Agent: resolveAgent(*agent)}
+	req.Mine = *address == "" && *target == "" && *username == "" && *tag == "" && *maker == ""
 	resp, err := roundtrip(*socket, req)
 	if err != nil {
 		return fail("cred list", asJSON, 1, err.Error(), daemonDownFix)

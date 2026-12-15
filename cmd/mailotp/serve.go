@@ -969,9 +969,11 @@ func (d *daemon) opCredList(req Request) Response {
 		Address:  strings.TrimSpace(req.Address),
 		Target:   strings.TrimSpace(req.Target),
 		Username: strings.TrimSpace(req.Username),
+		Tag:      strings.TrimSpace(req.Tag),
+		Maker:    strings.TrimSpace(req.Maker),
 		Limit:    req.Limit,
 	}
-	if f.Address == "" && f.Target == "" && f.Username == "" && req.Mine {
+	if f.Address == "" && f.Target == "" && f.Username == "" && f.Tag == "" && f.Maker == "" && req.Mine {
 		if strings.TrimSpace(req.Agent) == "" {
 			return Response{Error: "cred list with no filter lists your own accounts, and your agent label is unknown",
 				Fix: "mailotp cred list --agent <your label>, or mailotp cred list --target <site name>"}
@@ -1012,7 +1014,7 @@ func (d *daemon) opCredList(req Request) Response {
 		}
 		views = append(views, v)
 	}
-	log.Printf("cred list agent=%s address=%q target=%q username=%q mine=%t accounts=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, f.Mine, len(views))
+	log.Printf("cred list agent=%s address=%q target=%q username=%q tag=%q maker=%q mine=%t accounts=%d", agentLabel(req.Agent), f.Address, f.Target, f.Username, f.Tag, f.Maker, f.Mine, len(views))
 	resp := Response{OK: true, Accounts: views}
 	if len(views) == 0 {
 		resp.Next = d.noMatchNext(f)

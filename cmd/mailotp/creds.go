@@ -59,12 +59,15 @@ type Credential struct {
 
 // CredFilter selects ledger rows. Address and Username match exactly, ignoring
 // case; Target matches as a case-insensitive substring, so "example.com" finds
-// "https://app.example.com/signup". At least one of the three is required, so a
-// caller cannot dump the whole ledger in one read.
+// "https://app.example.com/signup"; Tag matches the +tag of an address; Maker
+// matches accounts any of whose rows one agent wrote. At least one of them is
+// required, so a caller cannot dump the whole ledger in one read.
 type CredFilter struct {
 	Address  string
 	Target   string // the site, matched by host: scheme and path are dropped
 	Username string
+	Tag      string // the +tag of an address, without the plus
+	Maker    string // an agent label: accounts any of whose rows it wrote
 	Limit    int
 	// Mine, with Agent, keeps the accounts Agent made or recorded a row for
 	// (every row of those accounts, so the newest and the note stay right).
@@ -162,7 +165,7 @@ func (c *CredStore) Add(cr Credential) (int64, error) {
 }
 
 // whereFor turns a filter into a WHERE clause and its arguments. At least one of
-// address, target or username is required.
+// address, target, username, tag or maker is required.
 func (f CredFilter) whereFor() (string, []any, error) {
 	var where []string
 	var args []any
@@ -180,6 +183,17 @@ func (f CredFilter) whereFor() (string, []any, error) {
 		// every site with that in its name.
 		where = append(where, "instr(lower(target), ?) > 0")
 		args = append(args, t)
+	}
+	if f.Tag != "" {
+		// The +tag of the address, without the plus: "+ab12cd34@".
+		where = append(where, "instr(lower(address), ?) > 0")
+		args = append(args, "+"+strings.ToLower(f.Tag)+"@")
+	}
+	if f.Maker != "" {
+		// Any row of the account written by that agent: who created it, or who
+		// recorded a password or a note later.
+		where = append(where, accountKeyExpr+" IN (SELECT "+accountKeyExpr+" FROM credentials WHERE agent = ? COLLATE NOCASE)")
+		args = append(args, f.Maker)
 	}
 	if f.Mine && f.Agent != "" {
 		where = append(where, accountKeyExpr+" IN (SELECT "+accountKeyExpr+" FROM credentials WHERE agent = ? COLLATE NOCASE)")

@@ -65,6 +65,8 @@ func main() {
 		os.Exit(cmdReopen(os.Args[2:]))
 	case "cred":
 		os.Exit(cmdCred(os.Args[2:]))
+	case "finding":
+		os.Exit(cmdFinding(os.Args[2:]))
 	case "help", "guide":
 		os.Stdout.WriteString(guide)
 		os.Exit(0)
@@ -88,6 +90,7 @@ func usage() {
   mailotp cred list [--target SITE | --address A | --username U] [--json]   (no filter: your own accounts; no passwords)
   mailotp cred get  --address A --password-only                           (or --json for the rows)
   mailotp cred save --target SITE --address A (--password-stdin | --note N)
+  mailotp finding   <ARTEX finding id> [--json]                            the test accounts a re-test should use (no passwords)
   mailotp mailboxes [--json]
   mailotp serve     [--socket PATH] [--db PATH] [--cred-db PATH] [--poll 15s] [--folders INBOX,Spam]
 Operator only, logged: mailotp query|fetch --operator [--mailbox NN] [--from s] [--subject s] [--since 1h]

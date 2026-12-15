@@ -40,6 +40,8 @@ type Request struct {
 	Username string `json:"username,omitempty"` // alloc, cred_save, cred_get
 	Password string `json:"password,omitempty"` // cred_save
 	Note     string `json:"note,omitempty"`     // alloc, cred_save
+	Tag      string `json:"tag,omitempty"`      // cred_list: the +tag of an address, without the plus
+	Maker    string `json:"maker,omitempty"`    // cred_list: an agent label: accounts any of whose rows it wrote
 	// Force lets reopen take an address mailotp has no record of (no ledger
 	// row, no allocation, no mail): an account made before the ledger existed.
 	// Every forced reopen is logged.

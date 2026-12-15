@@ -112,7 +112,7 @@ type discard struct{}
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 // commands are the subcommands, for suggestions.
-var commands = []string{"alloc", "fetch", "query", "release", "reopen", "cred list", "cred get", "cred save", "mailboxes", "help", "serve"}
+var commands = []string{"alloc", "fetch", "query", "release", "reopen", "cred list", "cred get", "cred save", "finding", "mailboxes", "help", "serve"}
 
 // commandAliases maps words agents type for a mailotp step to the command.
 var commandAliases = map[string]string{
@@ -185,6 +185,7 @@ Many agents use it at the same time, so each one works only with the addresses i
 3. Password changed  printf '%s' "$NEWPW" | mailotp cred save --address <a> --target https://<host> --password-stdin --note '<why>'
    Role changed      mailotp cred save --address <a> --target https://<host> --note '<new role>'
 4. Find accounts     mailotp cred list                      the accounts you made
+                     mailotp finding <ARTEX finding id>        the accounts a re-test of a finding should use (no passwords)
                      mailotp cred list --target <site name> every account on a site (no passwords)
 5. Use a password    PW=$(mailotp cred get --address <a> --password-only)   then use "$PW", then unset PW
 6. Invite someone    the invitee is a new account: alloc it first (mailbox 02), then invite that address.
