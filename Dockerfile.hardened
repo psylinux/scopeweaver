@@ -22,7 +22,7 @@ ARG PLAYWRIGHT_VERSION=1.65.0
 # the image tag in docker-compose.local.yml. It used to be a literal inside the go
 # build line and drifted: the image was tagged authfix.9 while /api/health still
 # answered authfix.3.
-ARG ARTEX_VERSION=0.1.0-authfix.19
+ARG ARTEX_VERSION=0.1.0-authfix.20
 
 FROM ${NODE_IMAGE} AS frontend
 WORKDIR /src/web
@@ -90,6 +90,21 @@ RUN set -eux; \
     ln -sf "$CHROME_BIN" /usr/bin/chromium-browser; \
     chmod -R a+rX /ms-playwright; \
     "$CHROME_BIN" --version
+
+# Tools the agents kept installing at runtime (2026-12-15, 132 install commands
+# measured): tor and torsocks for their own Tor circuits, libatomic1, and the
+# Python packages pinned in docker/agent-tools.txt (top level: requests pysocks
+# playwright paramiko dnspython cryptography h2 websocket-client pyjwt pillow
+# psycopg2-binary signxml websockets pycryptodome mmh3 brotli python-socketio
+# beautifulsoup4). Baked in so a redeploy does not make them reinstall.
+COPY docker/agent-tools.txt /tmp/agent-tools.txt
+RUN apt-get update && apt-get install -y --no-install-recommends tor torsocks libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --root-user-action=ignore -r /tmp/agent-tools.txt \
+    && rm /tmp/agent-tools.txt \
+    && test "$(pip show playwright | sed -n 's/^Version: //p')" = "${PLAYWRIGHT_VERSION}" \
+    && python3 -c "import requests, socks, playwright, paramiko, dns.resolver, cryptography, h2, websocket, jwt, PIL, psycopg2, signxml, websockets, Crypto, mmh3, brotli, socketio, bs4" \
+    && tor --version | head -n1
 
 WORKDIR /app
 COPY --from=backend /scopeweaver /app/scopeweaver
