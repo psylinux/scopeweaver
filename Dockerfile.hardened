@@ -22,7 +22,7 @@ ARG PLAYWRIGHT_VERSION=1.65.0
 # the image tag in docker-compose.local.yml. It used to be a literal inside the go
 # build line and drifted: the image was tagged authfix.9 while /api/health still
 # answered authfix.3.
-ARG ARTEX_VERSION=0.1.0-authfix.17
+ARG ARTEX_VERSION=0.1.0-authfix.18
 
 FROM ${NODE_IMAGE} AS frontend
 WORKDIR /src/web
