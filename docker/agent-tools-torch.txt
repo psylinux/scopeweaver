@@ -1,0 +1,4 @@
+# torch, CPU-only build (the server has no GPU; the default wheel pulls ~3 GB of
+# CUDA libraries). Installed with --no-deps from the PyTorch CPU index alone; its
+# dependencies are pinned in agent-tools.txt and come from PyPI.
+torch==2.15.0+cpu
